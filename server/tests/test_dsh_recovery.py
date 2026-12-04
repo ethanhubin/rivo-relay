@@ -1,4 +1,5 @@
 """Creation recovery, rejected input and native activity use positive evidence."""
+import base64
 import io
 import unittest
 
@@ -26,6 +27,28 @@ class DshRecoveryHttpTests(RelayHTTPFixture, unittest.TestCase):
             if expected == 'failed':
                 self.assertEqual('session/model-unavailable', result['errorCode'])
         self.assertEqual({}, self.bridge.prompts)
+
+    def test_image_model_rejection_settles_the_submission_and_allows_new_operations(self):
+        self.bridge.errors['prompt'] = {'code': 'dsh_model_image_unsupported',
+            'message': 'Model does not support image input.', 'certainty': 'rejected'}
+        url = 'data:image/png;base64,' + base64.b64encode(self.bridge.raw).decode()
+        payload = {'submissionId': 'image-rejected', 'input': [{'type': 'image', 'url': url}]}
+        _, failure, _ = self.request('POST', '/v1/threads/s/turns', payload, token=self.token)
+        self.assertEqual(('failed', 'dsh_model_image_unsupported'), (failure['status'], failure['errorCode']))
+        self.assertIsNone(failure['receipt'])
+        self.bridge.errors.clear()
+        _, recovered, _ = self.request('GET', '/v1/submissions/image-rejected', token=self.token)
+        self.assertEqual(failure, recovered)
+        _, replayed, _ = self.request('POST', '/v1/threads/s/turns', payload, token=self.token)
+        self.assertEqual(failure, replayed)
+        self.assertNotIn('image-rejected', self.bridge.prompts)
+
+        _, created, _ = self.request('POST', '/v1/threads',
+            {'submissionId': 'new-session', 'projectId': 'p'}, token=self.token)
+        self.assertEqual('accepted', created['status'])
+        _, sent, _ = self.request('POST', '/v1/threads/s/turns',
+            {'submissionId': 'next-message', 'text': 'continue'}, token=self.token)
+        self.assertEqual('input-accepted', sent['receipt']['kind'])
 
     def test_legacy_bridge_rejection_stays_compatible(self):
         self.bridge.errors['prompt'] = {'code': 'invalid_argument', 'message': 'invalid', 'uncertain': False}

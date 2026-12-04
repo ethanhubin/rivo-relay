@@ -603,6 +603,34 @@ test('HTTP certainty describes the admission phase, never a broad native error-c
   }
 });
 
+test('only the native model image rejection settles a dispatched prompt as failed', async t => {
+  const folder = await mkdtemp(join(tmpdir(), 'rivo-dsh-image-rejection-'));
+  const { bridge, ctx } = fixture();
+  const socketPath = join(folder, 'bridge.sock'), close = await serve(bridge, socketPath);
+  t.after(async () => { await close(); await rm(folder, { recursive: true }); });
+  const params = { sessionId: 's', requestId: 'image',
+    content: [{ type: 'image', mediaType: 'image/png', data: PNG.toString('base64') }] };
+  const reason = 'MODEL_DOES_NOT_SUPPORT_IMAGES';
+  for (const [nativeMarker, details, certainty, code] of [
+    [true, { reason }, 'rejected', 'dsh_model_image_unsupported'],
+    [true, { reason: 'OTHER_ATTACHMENT_FAILURE' }, 'unknown', 'session/attachment-invalid'],
+    [true, undefined, 'unknown', 'session/attachment-invalid'],
+    [false, { reason }, 'unknown', 'session/attachment-invalid'],
+  ]) {
+    ctx.typertGateway.invoke = async input => {
+      assert.equal(input.method, 'prompt');
+      assert.equal(input.args.request.content[0].type, 'image');
+      throw Object.assign(new Error('Model "text-model" does not support image input.'), {
+        code: 'session/attachment-invalid', isDSHRemoteError: nativeMarker, details,
+      });
+    };
+    const response = await request(socketPath, 'POST', '/rpc', { method: 'prompt', params });
+    assert.equal(response.body.error.code, code);
+    assert.equal(response.body.error.certainty, certainty);
+    assert.equal(response.body.error.uncertain, certainty === 'unknown');
+  }
+});
+
 test('a queued selection cancelled before native invocation is definitely rejected', async t => {
   const { bridge, ctx } = fixture(); t.after(() => bridge.close());
   let release, calls = 0;

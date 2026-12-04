@@ -56,6 +56,36 @@ class SubmissionCoordinatorTest {
         } finally { scope.cancel(); server.shutdown() }
     }
 
+    @Test fun rejectedDshImageReleasesSubmissionSlotForNewConversation() = runBlocking {
+        val server = MockWebServer(); server.start()
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        val vault = MemoryVault()
+        val statuses = mutableListOf<String>()
+        val errors = mutableListOf<Throwable>()
+        try {
+            server.enqueue(MockResponse().setBody("""{"submissionId":"image","status":"failed","errorCode":"dsh_model_image_unsupported"}"""))
+            server.enqueue(MockResponse().setBody("""{"submissionId":"new","status":"accepted","receipt":{"threadId":"new-session"}}"""))
+            val coordinator = SubmissionCoordinator(api(server), scope, vault, "key",
+                recoveryDelayMillis = 60_000, onResolved = { _, response -> statuses += response.string("status") },
+                failure = { errors += it })
+            coordinator.submit("/v1/threads/native/turns", JSONObject(), "发送消息", submissionId = "image")
+            idle(coordinator)
+            assertEquals(listOf("failed"), statuses)
+            assertNull(coordinator.state.value.pending)
+            assertNull(vault.value)
+            assertTrue(errors.single().message.orEmpty().contains("当前模型不支持图片输入"))
+
+            var created = false
+            coordinator.submit("/v1/threads", JSONObject(), "新建会话", submissionId = "new") { created = true }
+            idle(coordinator)
+            assertNull(coordinator.state.value.pending)
+            assertEquals(listOf("failed", "accepted"), statuses)
+            assertTrue(created)
+            assertEquals("/v1/threads/native/turns", server.takeRequest().path)
+            assertEquals("/v1/threads", server.takeRequest().path)
+        } finally { scope.cancel(); server.shutdown() }
+    }
+
     @Test fun dshInboxAcceptanceRequiresExactRuntimeOperationAndSubmissionIdentity() = runBlocking {
         data class Case(val operation: String = "turns", val runtime: String? = "dsh",
             val requestId: Any = "send-id", val acceptance: String? = "input", val accepted: Boolean = false)
