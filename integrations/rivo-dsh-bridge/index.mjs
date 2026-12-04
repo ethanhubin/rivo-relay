@@ -20,9 +20,9 @@ function failure(code, message) {
   return Object.assign(new Error(message), { code,
     ...(LOCAL_REJECTIONS.has(code) ? { certainty: 'rejected' } : {}) });
 }
-function withCertainty(error, certainty) {
+function withCertainty(error, certainty, code = error?.code ?? 'bridge_error') {
   return Object.assign(new Error(error?.message ?? String(error), { cause: error }), {
-    code: error?.code ?? 'bridge_error', certainty,
+    code, certainty,
   });
 }
 function nativePromptRejected(error) {
@@ -680,6 +680,11 @@ export class Bridge {
           return { accepted: true, requestId };
         });
       } catch (error) {
+        // DSH checks this reason before adding the prompt to the agent inbox.
+        if (dispatched && error?.isDSHRemoteError === true && error.code === 'session/attachment-invalid'
+            && error.details?.reason === 'MODEL_DOES_NOT_SUPPORT_IMAGES') {
+          throw withCertainty(error, 'rejected', 'dsh_model_image_unsupported');
+        }
         // This certainty concerns input admission only. A selection made before
         // prompt can remain changed; no rollback or native error-code guesswork.
         throw withCertainty(error, !dispatched || nativePromptRejected(error) ? 'rejected' : 'unknown');

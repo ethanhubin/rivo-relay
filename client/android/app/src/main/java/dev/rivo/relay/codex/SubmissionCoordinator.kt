@@ -112,6 +112,7 @@ class SubmissionCoordinator(private val api: RelayApi, private val scope: Corout
     }
     private fun failureMessage(response: JSONObject, label: String): String = when (response.string("errorCode")) {
         "submission_not_received" -> "节点未收到该操作，已解除等待；草稿已保留，请重新发送。"
+        "dsh_model_image_unsupported" -> "当前模型不支持图片输入。请切换到支持图片的模型后重试。"
         "usage_reset_recovery_only" -> "已尝试核对原额度重置，请查看刷新后的额度再确认；本次未创建新的兑换"
         "usage_reset_unsupported" -> "此节点不支持额度重置，请更新节点"
         "usage_reset_account_unverified" -> "无法确认当前 ChatGPT 账户，未重置额度"
