@@ -13,12 +13,13 @@ OPERATIONS = frozenset({
     'session.create', 'session.send', 'session.interrupt', 'session.continue',
     'session.steer', 'session.fork', 'session.pin', 'session.archive',
     'session.delete', 'session.settings', 'session.models', 'session.goal',
-    'session.queue', 'session.ownership', 'session.review', 'session.prediction',
+    'session.queue', 'session.queue.native', 'session.ownership', 'session.review', 'session.prediction',
     'session.plan', 'files.read', 'files.upload', 'files.browse',
     'attachments.images', 'media.read', 'session.service_tier', 'session.permissions',
     'workspace.manage', 'interaction.respond',
     'todo.dispatch', 'sites.read', 'usage.reset',
 })
+NATIVE_QUEUE_MUTATIONS = frozenset('thread.native_queue.' + action for action in ('edit', 'remove', 'steer'))
 
 
 class CapabilityProvider(Protocol):
@@ -56,7 +57,7 @@ def session_restrictions(snapshot):
     blocked = snapshot.get('readOnly') or control.get('canOperate') is False
     stale = not history_usable(snapshot)
     guarded = {'session.send', 'session.interrupt', 'session.continue', 'session.steer',
-               'session.settings', 'session.goal', 'session.review', 'session.prediction',
+               'session.settings', 'session.goal', 'session.review', 'session.prediction', 'session.queue.native',
                'session.plan', 'session.service_tier', 'session.permissions', 'interaction.respond'}
     reason = 'session_stale' if stale else 'session_read_only' if blocked else None
     return {name: reason for name in guarded} if reason else {}
@@ -107,6 +108,8 @@ def submission_requirements(operation, payload):
     result = set()
     if operation in mapping:
         result.add(mapping[operation])
+    if operation in NATIVE_QUEUE_MUTATIONS:
+        result.add('session.queue.native')
     if operation in {'thread.queue.enqueue', 'thread.queue.reorder', 'thread.queue.edit',
                      'thread.queue.remove', 'thread.queue.steer', 'thread.queue.recover', 'thread.queue.dismiss'}:
         result.add('session.queue')

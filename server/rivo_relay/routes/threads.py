@@ -1,5 +1,7 @@
 """Authenticated JSON routes for threads resources."""
 
+import re
+
 from ..client_projection import client_history, client_session
 from .common import ApiError, required, permission_options, native_input
 
@@ -92,6 +94,21 @@ def route(handler, path, query, body, connection):
                 lambda: codex.workspaces.cleanup(thread_id, revision, discard))
         if len(path) == 4 and path[3] == "queue" and method == "POST":
             sid, operation = required(body, "submissionId"), required(body, "operation")
+            if 'nativeRevision' in body:
+                revision, item_id = required(body, 'nativeRevision'), required(body, 'itemId')
+                if operation not in {'edit', 'remove', 'steer'} or not re.fullmatch('[a-f0-9]{64}', revision):
+                    raise ApiError(400, 'invalid_request', 'Invalid native queue operation or revision')
+                text = required(body, 'text', limit=16384) if operation == 'edit' else None
+                turn = None
+                if operation == 'steer':
+                    turn_id = required(body, 'expectedTurnId')
+                    match = re.fullmatch(r'dsh-turn-([1-9][0-9]{0,15})', turn_id)
+                    if not match:
+                        raise ApiError(400, 'invalid_request', 'Invalid DSH turn identity')
+                    turn = int(match[1])
+                return handler.app.submit(connection_id, sid, 'thread.native_queue.' + operation, thread_id, body,
+                    lambda: sessions.change_native_queue(thread_id, submission_id=sid, item_id=item_id,
+                        revision=revision, operation=operation, text=text, expected_turn=turn))
             if operation == "enqueue":
                 items = native_input(body)
                 if not items: raise ApiError(400, "invalid_request", "input required")

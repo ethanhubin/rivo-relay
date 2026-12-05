@@ -18,7 +18,7 @@ from .todos import TodoStore
 from .media import MediaService
 from .speech import SpeechService
 from .node_name import NodeName
-from .runtime_capabilities import declare, require, submission_requirements
+from .runtime_capabilities import NATIVE_QUEUE_MUTATIONS, declare, require, submission_requirements
 from .runtime_sessions import SessionService
 
 
@@ -124,7 +124,7 @@ class RelayApp:
             for capability in sorted(submission_requirements(operation, payload)):
                 self.require_capability(capability)
             from .submission_dispatch import observe_dispatch
-            tracked = operation in {'thread.turns', 'thread.continue', 'thread.create', 'thread.fork'}
+            tracked = operation in {'thread.turns', 'thread.continue', 'thread.create', 'thread.fork'} | NATIVE_QUEUE_MUTATIONS
             local = operation in {'thread.queue.enqueue', 'thread.queue.remove', 'thread.queue.dismiss',
                                   'thread.queue.edit', 'thread.queue.reorder', 'thread.queue.recover'}
             if local:

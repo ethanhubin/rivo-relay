@@ -8,8 +8,9 @@ data class RuntimeOperation(val supported: Boolean, val available: Boolean, val 
 class RuntimeCapabilities private constructor(private val operations: Map<String, RuntimeOperation>?, val maxAttachmentBytes: Long = 1024L * 1024 * 1024, private val pending: Boolean = false) {
     fun operation(id: String): RuntimeOperation = operations?.get(id)
         ?: settingFallbacks[id]?.let { operation(it) }
-        ?: if (operations == null) RuntimeOperation(true, true) else RuntimeOperation(false, false, "unsupported")
+        ?: if (operations == null && id != "session.queue.native") RuntimeOperation(true, true) else RuntimeOperation(false, false, "unsupported")
     fun allows(id: String) = operation(id).let { it.supported && it.available }
+    val canQueueMessages: Boolean get() = allows("session.queue") || allows("session.queue.native")
     fun supports(id: String) = operation(id).supported
     /** Keep entry points visible while loading, without granting execution. */
     fun shows(id: String) = pending || supports(id)

@@ -34,6 +34,10 @@ class FakeBridge:
         self.errors = {}
         self.running = False
         self.requests = []
+        self.capabilities = []
+        self.queue = []
+        self.queue_receipts = {}
+        self.drop_queue_reply = False
         self.last_response = None
         self.events = [event(0, 'turn/start', {'turn': 7}),
             event(1, 'user/message', {'id': 'u', 'source': {'kind': 'user', 'rpcId': 'previous'}, 'content': [{'type': 'text', 'text': '你好'}]}),
@@ -44,7 +48,7 @@ class FakeBridge:
         if method in self.errors:
             raise BridgeFailure(self.errors[method])
         if method == 'status':
-            return {'generation': self.generation, 'connected': True}
+            return {'generation': self.generation, 'connected': True, 'capabilities': self.capabilities}
         if method == 'projects':
             return {'items': [{'workspaceId': 'p', 'path': '/tmp/project', 'title': 'Project', 'sessionIds': ['s', *self.created]}], 'archivedSessionIds': [], 'pinnedSessionIds': []}
         if method == 'sessions':
@@ -53,7 +57,7 @@ class FakeBridge:
         if method == 'snapshot':
             return {'generation': self.generation, 'page': {'cursor': 3, 'header': {'id': 's'}, 'hasMore': False,
                      'records': [{'type': 'event', 'event': e} for e in self.events]},
-                    'state': {'cursor': 3, 'running': self.running}, 'requests': self.requests}
+                    'state': {'cursor': 3, 'running': self.running}, 'requests': self.requests, 'queue': self.queue}
         if method == 'create':
             if set(params) != {'workspaceId', 'sessionId'}: raise ValueError('workspace and cwd cannot coexist')
             self.created[params['sessionId']] = params['workspaceId']
@@ -69,6 +73,22 @@ class FakeBridge:
             return {'accepted': True, 'requestId': params['requestId']}
         if method == 'receipt':
             return {'accepted': params['requestId'] in self.prompts, 'requestId': params['requestId']}
+        if method == 'changeQueue':
+            row = next((row for row in self.queue if row['id'] == params['itemId']
+                        and row['nativeRevision'] == params['revision']), None)
+            if row is None:
+                raise BridgeFailure({'code': 'dsh_queue_changed', 'certainty': 'rejected'})
+            if params['operation'] == 'edit':
+                row.update(text=params['text'], nativeRevision='b' * 64)
+            else:
+                self.queue.remove(row)
+            receipt = {'accepted': True, **{key: params[key] for key in ('sessionId', 'requestId', 'itemId')}}
+            self.queue_receipts[params['requestId']] = receipt
+            if self.drop_queue_reply:
+                raise ConnectionResetError()
+            return receipt
+        if method == 'queueReceipt':
+            return self.queue_receipts.get(params['requestId'], {'accepted': False})
         if method == 'respond':
             self.last_response = params
             return {'accepted': True}
@@ -155,6 +175,45 @@ class DshHttpTests(RelayHTTPFixture, unittest.TestCase):
         self.assertEqual('accepted', result['status'])
         self.assertEqual({result['receipt']['threadId']: 'p'}, self.bridge.created)
         self.assertTrue(result['receipt']['threadId'].startswith('session-'))
+
+    def test_native_queue_uses_dsh_for_running_prompt_projection_and_mutations(self):
+        self.bridge.capabilities = ['session.queue.native']
+        self.native._refresh_status()
+        self.bridge.running = True
+        _, running_send, _ = self.request('POST', '/v1/threads/s/turns',
+            {'submissionId': 'second', 'text': '待发'}, token=self.token)
+        self.assertEqual('input-accepted', running_send['receipt']['kind'])
+        self.assertEqual({'sessionId': 's', 'requestId': 'second', 'text': '待发'}, self.bridge.prompts['second'])
+        self.bridge.queue = [{'id': 'native-id', 'clientId': 'second', 'status': 'waiting', 'text': '待发',
+                              'canEdit': True, 'placement': 'queued', 'nativeRevision': 'a' * 64}]
+        session = '/v1/threads/s?limit=2'
+        _, head, _ = self.request('GET', session, token=self.token)
+        self.assertTrue(head['capabilities']['operations']['session.queue.native']['available'])
+        self.assertFalse(head['capabilities']['operations']['session.queue']['supported'])
+        self.assertEqual(self.bridge.queue, head['queue'])
+        self.assertEqual([], self.app.queue.list('s'))
+        path = '/v1/threads/s/queue'
+        payload = {'submissionId': 'edit', 'operation': 'edit', 'itemId': 'native-id',
+                   'nativeRevision': 'a' * 64, 'text': '编辑后'}
+        _, edited, _ = self.request('POST', path, payload, token=self.token)
+        self.assertEqual('accepted', edited['status'])
+        self.assertEqual({'kind': 'mutation-applied', 'submissionId': 'edit',
+                          'threadId': 's', 'itemId': 'native-id'}, edited['receipt'])
+        _, repeated, _ = self.request('POST', path, payload, token=self.token)
+        self.assertEqual(edited, repeated)
+        _, current, _ = self.request('GET', session + '&knownHeadRevision=' + head['nativeHeadRevision'], token=self.token)
+        self.assertTrue(current['historyUnchanged'])
+        self.assertEqual('编辑后', current['queue'][0]['text'])
+        remove = {'operation': 'remove', 'itemId': 'native-id'}
+        _, stale, _ = self.request('POST', path, {**remove, 'submissionId': 'stale', 'nativeRevision': 'a' * 64}, token=self.token)
+        self.assertEqual(('failed', 'dsh_queue_changed'), (stale['status'], stale['errorCode']))
+        self.bridge.drop_queue_reply = True
+        _, lost, _ = self.request('POST', path, {**remove, 'submissionId': 'remove', 'nativeRevision': 'b' * 64}, token=self.token)
+        self.assertEqual('unknown', lost['status'])
+        _, recovered, _ = self.request('GET', '/v1/submissions/remove', token=self.token)
+        self.assertEqual('accepted', recovered['status'])
+        self.assertEqual('native-id', recovered['receipt']['itemId'])
+        self.assertEqual([], self.bridge.queue)
 
     def test_disconnect_after_acceptance_recovers_without_resending(self):
         self.bridge.drop_prompt_reply = True

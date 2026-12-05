@@ -139,6 +139,7 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
         dismissButton = { TextButton(enabled = !busy, onClick = { forkTurn = null }) { Text("取消") } })
     val snapshot = state.snapshot
     val capabilities = LocalRuntimeCapabilities.current.withOverrides(snapshot?.capabilities)
+    val nativeQueue = capabilities.supports("session.queue.native")
     androidx.compose.runtime.SideEffect { mediaClient?.updateRevision(state.mediaValidationEpoch) }
     var mediaAssets by remember(mediaClient) { mutableStateOf(emptyList<JSONObject>()) }
     val generated = remember(snapshot?.messages) { generatedMediaRequests(snapshot?.messages.orEmpty()) }
@@ -170,6 +171,8 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
         sources
     }
     var removingQueue by remember(state.id) { mutableStateOf<QueueTask?>(null) }
+    var viewingNativeQueue by remember(state.id) { mutableStateOf<QueueTask?>(null) }
+    var editingNativeQueue by remember(state.id) { mutableStateOf<QueueTask?>(null) }
     var draft by rememberSaveable(state.id) { mutableStateOf("") }
     var stopConfirm by remember(state.id) { mutableStateOf(false) }
     var settingsOpen by remember(state.id) { mutableStateOf(false) }
@@ -218,7 +221,8 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
     val scope = rememberCoroutineScope()
     val currentSessionId by rememberUpdatedState(state.id)
     val canOperate = state.control().canOperate
-    val inputLocked = blocked || busy || writerBusy || pendingFirstTurnSent || pendingReceiptUnresolved || (pendingTitle == null && !state.canCompose()) || snapshot?.requests?.isNotEmpty() == true
+    val inputLocked = blocked || busy || writerBusy || pendingFirstTurnSent || pendingReceiptUnresolved ||
+        (pendingTitle == null && !state.canCompose()) || !nativeQueue && snapshot?.requests?.isNotEmpty() == true
     val latestInputLocked by rememberUpdatedState(inputLocked)
     LaunchedEffect(inputLocked) {
         if (inputLocked) {
@@ -792,11 +796,18 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
         }
         val waitingQueue = snapshot?.queue.orEmpty().filter { it.status !in setOf("running", "dispatching") && !it.recoveryRequired && it.id != snapshot?.recoveryTask?.id }
         val displayedQueue = waitingQueue + projectedPendingQueue(snapshot, state.pendingMessages)
-        if (capabilities.allows("session.queue") && snapshot != null && displayedQueue.isNotEmpty()) ExecutionQueuePanel(snapshot.id, displayedQueue, !busy && !blocked && !writerBusy && state.canManageQueue(),
-            canSteer = capabilities.allows("session.steer") && canOperate && snapshot.activeTurnId.isNotBlank() && snapshot.requests.isEmpty(),
-            onEdit = ::editQueuedTask, onWithdraw = { removingQueue = it },
-            onSteer = { task -> onQueue(JSONObject().put("operation", "steer").put("itemId", task.id).put("revision", task.revision).put("expectedTurnId", snapshot.activeTurnId), {}) },
-            onReorder = { ids, expected -> onQueue(JSONObject().put("operation", "reorder").put("ids", JSONArray(ids)).put("expectedIds", JSONArray(expected)), {}) })
+        if ((nativeQueue || capabilities.allows("session.queue")) && snapshot != null && displayedQueue.isNotEmpty()) {
+            ExecutionQueuePanel(snapshot.id, displayedQueue,
+                enabled = !busy && !blocked && !writerBusy && state.canManageQueue() &&
+                    (!nativeQueue || capabilities.allows("session.queue.native") && canOperate),
+                canSteer = (nativeQueue || capabilities.allows("session.steer")) && canOperate &&
+                    snapshot.activeTurnId.isNotBlank() && snapshot.requests.isEmpty(),
+                onEdit = { task -> if (nativeQueue) editingNativeQueue = task else editQueuedTask(task) },
+                onWithdraw = { removingQueue = it },
+                onSteer = { task -> onQueue(task.action("steer").put("expectedTurnId", snapshot.activeTurnId), {}) },
+                onReorder = { ids, expected -> onQueue(JSONObject().put("operation", "reorder").put("ids", JSONArray(ids)).put("expectedIds", JSONArray(expected)), {}) },
+                nativeQueue = nativeQueue, onView = { viewingNativeQueue = it })
+        }
         if (pendingTitle != null) {
             LaunchedEffect(state.id, capabilities.allows("session.models")) { if (capabilities.allows("session.models")) onLoadModels() }
         }
@@ -830,7 +841,7 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
             preparing = preparing, error = attachmentError, enabled = !busy && !inputLocked && draftLoaded,
             textEditable = textEditable, attachmentsEnabled = attachmentsEnabled,
             prediction = visiblePrediction,
-            canSend = (attachmentsEnabled || images.isEmpty() && files.isEmpty()) && capabilities.allows("session.send") && (snapshot?.shouldQueueInput != true || capabilities.allows("session.queue")) && (images.isEmpty() || capabilities.allows("attachments.images")) && (files.isEmpty() || capabilities.allows("files.upload")) && !(goalMode && displayedGoal == null) && !pendingReceiptUnresolved && !pendingFirstTurnSent && (pendingGoal == null || goalCapability == true) && (sendText.isNotBlank() || images.isNotEmpty() || files.isNotEmpty() || pendingGoal != null) && !state.stale && (snapshot != null || pendingTitle != null && pendingReady),
+            canSend = (attachmentsEnabled || images.isEmpty() && files.isEmpty()) && capabilities.allows("session.send") && (snapshot?.shouldQueueInput != true || capabilities.canQueueMessages) && (images.isEmpty() || capabilities.allows("attachments.images")) && (files.isEmpty() || capabilities.allows("files.upload")) && !(goalMode && displayedGoal == null) && !pendingReceiptUnresolved && !pendingFirstTurnSent && (pendingGoal == null || goalCapability == true) && (sendText.isNotBlank() || images.isNotEmpty() || files.isNotEmpty() || pendingGoal != null) && !state.stale && (snapshot != null || pendingTitle != null && pendingReady),
             canContinue = capabilities.allows("session.continue") && state.canContinueTask() && !blocked && !submissionInFlight, onContinue = onContinue,
             isRunning = snapshot?.activeTurnId?.isNotBlank() == true, canStop = capabilities.allows("session.interrupt") && !busy && !blocked && !state.stale && canOperate, busy = busy,
             onAddImage = { focus.clearFocus(); keyboard?.hide(); imagePickerTarget = state.id; picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
@@ -896,7 +907,7 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
                 else onSend(nativeInputs(sendText, images, files), effectiveModel, effectiveEffort, accepted)
             },
             onStop = { stopConfirm = true },
-            queueing = capabilities.allows("session.queue") && snapshot != null && canOperate && snapshot.shouldQueueInput,
+            queueing = capabilities.canQueueMessages && snapshot != null && canOperate && snapshot.shouldQueueInput,
             capabilities = capabilities,
         )
         }
@@ -913,10 +924,38 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
             })
         }
     }
+    viewingNativeQueue?.let { task ->
+        AlertDialog(onDismissRequest = { viewingNativeQueue = null }, title = { Text("待发消息") },
+            text = {
+                Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
+                    if (task.text.isNotBlank()) Text(task.text)
+                    if (task.nativeTextTruncated) Text("此处显示消息的前 16,384 个字符。")
+                    if (task.hasNativeAttachments) Text("含附件")
+                }
+            }, confirmButton = { TextButton(onClick = { viewingNativeQueue = null }) { Text("关闭") } })
+    }
+    val nativeQueueWritable = !busy && !blocked && !writerBusy && state.canManageQueue() &&
+        capabilities.allows("session.queue.native") && canOperate
+    editingNativeQueue?.let { task ->
+        var text by remember(task.id, task.nativeRevision) { mutableStateOf(task.text) }
+        val current = snapshot?.queue?.any { it.id == task.id && it.nativeRevision == task.nativeRevision } == true
+        AlertDialog(onDismissRequest = { if (!busy) editingNativeQueue = null }, title = { Text("编辑待发消息") },
+            text = {
+                OutlinedTextField(text, { text = it }, enabled = !busy, minLines = 3, maxLines = 8,
+                    modifier = Modifier.fillMaxWidth().testTag("native_queue_text"),
+                    supportingText = if (current) null else ({ Text("消息已变化，请重新打开。") }))
+            }, confirmButton = {
+                TextButton(enabled = nativeQueueWritable && current && text.isNotBlank() && text != task.text && text.length <= 16384,
+                    onClick = { onQueue(task.action("edit").put("text", text)) { editingNativeQueue = null } }) { Text("保存") }
+            }, dismissButton = { TextButton(onClick = { editingNativeQueue = null }) { Text("取消") } })
+    }
     removingQueue?.let { task -> AlertDialog(onDismissRequest = { if (!busy) removingQueue = null },
         title = { dev.rivo.relay.ui.chat.ThemedTextContextMenu { Text(if (task.recoveryRequired) "忽略待恢复记录？" else "撤回待发任务？") } },
         text = { dev.rivo.relay.ui.chat.ThemedTextContextMenu { Text(if (task.recoveryRequired) "仅移除此队列记录，不会停止或重新发送原任务。请先核对会话历史。" else "该任务将从等待队列移除，不再执行。") } },
-        confirmButton = { TextButton(onClick = { onQueue(JSONObject().put("operation", if (task.recoveryRequired) "dismiss" else "remove").put("itemId", task.id).put("revision", task.revision)) { removingQueue = null } }, enabled = !busy && !blocked && !writerBusy && state.canManageQueue(), modifier = Modifier.testTag("queue_remove")) { Text(if (task.recoveryRequired) "确认忽略" else "确认撤回") } },
+        confirmButton = { TextButton(onClick = { onQueue(task.action(if (task.recoveryRequired) "dismiss" else "remove")) { removingQueue = null } },
+            enabled = if (task.nativeRevision.isBlank()) !busy && !blocked && !writerBusy && state.canManageQueue() else nativeQueueWritable &&
+                snapshot?.queue?.any { it.id == task.id && it.nativeRevision == task.nativeRevision } == true,
+            modifier = Modifier.testTag("queue_remove")) { Text(if (task.recoveryRequired) "确认忽略" else "确认撤回") } },
         dismissButton = { TextButton(onClick = { removingQueue = null }) { Text("取消") } }) }
     filePath?.takeIf { capabilities.allows("files.read") || capabilities.allows("media.read") && isMediaImageSource(it) }?.let { FilePreviewDialog(it, readFile, downloadFile, initialAction = fileAction, forceKind = FileOpenKind.IMAGE.takeIf { _ -> isMediaImageSource(it) }) { filePath = null; fileAction = null } }
     if (workspaceFileDialog && capabilities.allows("files.browse") && !inputLocked) WorkspaceFilePicker(cwd, readDirectory,

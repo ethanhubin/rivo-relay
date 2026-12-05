@@ -74,6 +74,54 @@ class QueueAndPinUiTest {
             assertEquals(listOf("1", "2", "3", "4", "5"), expected)
         }
     }
+    @Test fun runningDshSessionCanSendAndManageNativeQueue() {
+        val nativeItem = "a".repeat(64)
+        val attachmentItem = "b".repeat(64)
+        val snapshot = sessionSnapshot(JSONObject("""
+            {"thread":{"id":"dsh-thread","turns":[]},"activeTurnId":"dsh-turn-7","status":"running",
+             "capabilities":{"schemaVersion":1,"operations":{
+                 "session.send":{"supported":true,"available":true},
+                 "session.queue.native":{"supported":true,"available":true}}},
+             "queue":[
+                 {"id":"text","text":"原始文字","status":"waiting","placement":"queued","canEdit":true,"nativeRevision":"$nativeItem"},
+                 {"id":"file","status":"waiting","placement":"queued","hasAttachments":true,"nativeRevision":"$attachmentItem"}]}
+        """.trimIndent()))
+        val operations = mutableListOf<JSONObject>()
+        var sent = ""
+        compose.setContent { RivoTheme { Surface(Modifier.fillMaxSize()) { Box(Modifier.systemBarsPadding()) {
+            ChatScreen(SessionState(id = snapshot.id, snapshot = snapshot), false, false, emptyList(), {},
+                onSend = { input, _, _, accepted -> sent = input.getJSONObject(0).getString("text"); accepted() },
+                onStop = {}, onRespond = { _, _ -> }, onRefresh = {}, onLoadModels = {}, onEarlier = {},
+                readFile = { JSONObject() }, onQueue = { body, accepted -> operations += body; accepted() })
+        } } } }
+        compose.onNodeWithTag("message_input").performTextInput("运行中发送")
+        compose.onNodeWithTag("send_message").assertTextContains("排队", substring = true).performClick()
+        compose.runOnIdle { assertEquals("运行中发送", sent) }
+        compose.onNodeWithTag("native_queue_actions_text").performClick()
+        compose.onNodeWithText("编辑文字").performClick()
+        compose.onNodeWithTag("native_queue_text").performTextReplacement("更新文字")
+        compose.onNodeWithText("保存").performClick()
+        compose.runOnIdle {
+            assertEquals("edit", operations.last().getString("operation"))
+            assertEquals(nativeItem, operations.last().getString("nativeRevision"))
+            assertEquals("更新文字", operations.last().getString("text"))
+        }
+        compose.onNodeWithTag("native_queue_actions_text").performClick()
+        compose.onNodeWithText("移至当前轮次").performClick()
+        compose.runOnIdle { assertEquals("dsh-turn-7", operations.last().getString("expectedTurnId")) }
+        compose.onNodeWithTag("native_queue_actions_file").performClick()
+        compose.onNodeWithText("编辑文字").assertDoesNotExist()
+        compose.onNodeWithText("查看消息").performClick()
+        compose.onNodeWithText("含附件").assertIsDisplayed()
+        compose.onNodeWithText("关闭").performClick()
+        compose.onNodeWithTag("native_queue_actions_file").performClick()
+        compose.onNodeWithText("撤回消息").performClick()
+        compose.onNodeWithTag("queue_remove").performClick()
+        compose.runOnIdle {
+            assertEquals("remove", operations.last().getString("operation"))
+            assertEquals(attachmentItem, operations.last().getString("nativeRevision"))
+        }
+    }
     @Test fun queueEditWithdrawAndSteerUseNativeTurnAndRevisions() {
         compose.activityRule.scenario.onActivity { activity ->
             activity.enableEdgeToEdge()

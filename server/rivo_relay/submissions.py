@@ -10,6 +10,10 @@ from typing import Any, Callable
 
 from .database import Database
 from .receipts import ReceiptConflict, merge_receipts, validate_receipt, dispatch_receipt_matches, identity
+from .runtime_capabilities import NATIVE_QUEUE_MUTATIONS
+
+_DISPATCH_TRACKED = {'thread.turns', 'thread.continue', 'thread.create', 'thread.fork',
+                     'thread.goal', 'thread.ownership'} | NATIVE_QUEUE_MUTATIONS
 
 
 class SubmissionConflict(ValueError):
@@ -235,7 +239,7 @@ class SubmissionStore:
         """Called synchronously at the actual turn boundary; failure prevents sending."""
         with self.db.transaction() as db:
             row = db.execute('SELECT * FROM submissions WHERE id=?', (submission_id,)).fetchone()
-            if row is None or row['status'] != 'pending' or row['operation'] not in {'thread.turns', 'thread.continue', 'thread.create', 'thread.fork', 'thread.goal', 'thread.ownership'}:
+            if row is None or row['status'] != 'pending' or row['operation'] not in _DISPATCH_TRACKED:
                 raise SubmissionConflict('Submission cannot advance dispatch')
             expected = {'preparing': None, 'dispatching': 'preparing', 'received': 'dispatching'}
             if phase not in expected or row['dispatch_phase'] != expected[phase]:
@@ -281,7 +285,7 @@ class SubmissionStore:
                 return None
             if row['dispatch_phase'] == 'local_transaction' and row['receipt_json'] is None:
                 return self.mark_failed(submission_id, failure_code or 'operation_not_dispatched')
-            if row['operation'] not in {'thread.turns', 'thread.continue', 'thread.create', 'thread.fork', 'thread.goal', 'thread.ownership'}:
+            if row['operation'] not in _DISPATCH_TRACKED:
                 return None
             if row['dispatch_phase'] == 'preparing' and row['receipt_json'] is None:
                 return self.mark_failed(submission_id, failure_code or ('turn_not_dispatched' if row['operation'] in {'thread.turns', 'thread.continue'} else 'operation_not_dispatched'))
