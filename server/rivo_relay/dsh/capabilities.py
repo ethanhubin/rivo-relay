@@ -3,7 +3,8 @@ from ..runtime_capabilities import declare, session_restrictions
 from .uploads import MAX_FILE_BYTES
 
 SUPPORTED = frozenset({'session.create', 'session.send', 'session.interrupt', 'interaction.respond'})
-OPTIONAL = frozenset({'media.read', 'session.models', 'session.settings', 'attachments.images', 'files.upload', 'session.plan'})
+OPTIONAL = frozenset({'media.read', 'session.models', 'session.settings', 'attachments.images',
+                      'files.upload', 'session.plan', 'session.queue.native'})
 
 
 def capabilities(*, connected, snapshot=None, features=()):

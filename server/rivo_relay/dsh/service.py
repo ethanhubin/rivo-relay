@@ -7,10 +7,11 @@ import base64
 import uuid
 from ..codex.connection import CodexError
 from ..operation_gates import ThreadGates
+from ..runtime_capabilities import NATIVE_QUEUE_MUTATIONS
 from ..submission_dispatch import dispatch_phase, creation_phase, creation_intent
 from .transport import BridgeTransport
 from .projection import project, digest, turn_id, stream_text as projected_stream_text
-from .receipts import accepted_receipt
+from .receipts import accepted_receipt, queue_mutation_receipt
 from .interaction_contract import project_interaction, native_decision
 from ..runtime_state import session_state, invalidated, interaction
 
@@ -460,6 +461,7 @@ class DshService:
         result = {'thread': {'id': thread_id, 'turns': selected, 'cwd': header.get('cwd', ''),
                             'updatedAt': (events[-1].get('time', 0) if events else 0) / 1000},
                   'requests': requests, 'settings': settings(first.get('selected')), 'status': status,
+                  'queue': first.get('queue', []),
                   'activeTurnId': current if state.get('running') or requests or pending_input else None,
                   'control': {'state': 'writable', 'canOperate': True, 'action': None}, 'readOnly': False,
                   'nativeSync': {'state': 'ready'}, 'nativeRuntime': {'runtime': 'dsh', 'displayName': 'DSH', 'handoffAvailable': False},
@@ -552,6 +554,23 @@ class DshService:
         dispatch_phase(client_message_id, thread_id, 'received', receipt)
         return receipt
 
+    def change_native_queue(self, thread_id, *, submission_id, item_id, revision, operation, text, expected_turn):
+        dispatch_phase(submission_id, thread_id, 'preparing')
+        self._require_feature('session.queue.native')
+        params = {'sessionId': thread_id, 'itemId': item_id, 'requestId': submission_id,
+                  'revision': revision, 'operation': operation}
+        if text is not None:
+            params['text'] = text
+        if expected_turn is not None:
+            params['expectedTurn'] = expected_turn
+        dispatch_phase(submission_id, thread_id, 'dispatching')
+        result = self._call('changeQueue', params)
+        receipt = queue_mutation_receipt(result, thread_id, submission_id)
+        if receipt is None or receipt['itemId'] != item_id:
+            raise CodexError('DSH queue mutation receipt missing', code='dsh_protocol', request_sent=True)
+        dispatch_phase(submission_id, thread_id, 'received', receipt)
+        return receipt
+
     def recover_submission(self, record):
         if record['operation'] == 'thread.create':
             intent = record.get('intent')
@@ -563,11 +582,13 @@ class DshService:
                     and result.get('sessionId') == intent['sessionId'] and result.get('workspaceId') == intent['projectId']):
                 return {'threadId': intent['sessionId']}
             return None
-        if record['operation'] != 'thread.turns':
-            return None
         thread_id, request_id = record['target'], record['id']
-        result = self._call('receipt', {'sessionId': thread_id, 'requestId': request_id})
-        return accepted_receipt(result, thread_id, request_id)
+        params = {'sessionId': thread_id, 'requestId': request_id}
+        if record['operation'] in NATIVE_QUEUE_MUTATIONS:
+            return queue_mutation_receipt(self._call('queueReceipt', params), thread_id, request_id)
+        if record['operation'] == 'thread.turns':
+            return accepted_receipt(self._call('receipt', params), thread_id, request_id)
+        return None
 
     def interrupt(self, thread_id, turn_id=None):
         snapshot = self.get_session(thread_id, limit=2)

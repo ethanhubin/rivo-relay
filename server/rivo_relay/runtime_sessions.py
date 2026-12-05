@@ -51,14 +51,20 @@ class SessionService:
         # get_session captures state + interactions in the adapter's control cut.
         # Do not append a generation obtained from a later status/read call.
         snapshot = self._backend.get_session(session_id, **options)
-        return {**snapshot, 'capabilities': self._capabilities(snapshot=snapshot),
-                'queue': self._queue.list(session_id)}
+        queue = snapshot['queue'] if 'queue' in snapshot else self._queue.list(session_id)
+        return {**snapshot, 'capabilities': self._capabilities(snapshot=snapshot), 'queue': queue}
 
     def history(self, session_id, **options):
         return self._backend.history(session_id, **options)
 
     def send(self, session_id, text, **options):
         return self._backend.send(session_id, text, **options)
+
+    def change_native_queue(self, session_id, **options):
+        provider = getattr(self._backend, 'change_native_queue', None)
+        if provider is None:
+            raise CapabilityError('session.queue.native')
+        return provider(session_id, **options)
 
     def interrupt(self, session_id, execution_id):
         # The existing HTTP turnId spelling is retained at the compatibility edge.

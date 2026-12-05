@@ -5,6 +5,7 @@ records remain readable and are not rewritten merely because they were read.
 """
 from __future__ import annotations
 from dataclasses import dataclass
+from .runtime_capabilities import NATIVE_QUEUE_MUTATIONS
 
 
 class ReceiptConflict(ValueError):
@@ -97,6 +98,9 @@ def validate_receipt(receipt, submission_id, operation, target, *, accepted=Fals
         if (receipt.get('kind') != 'mutation-applied' or receipt.get('threadId') != target
                 or not all(receipt.get(key) for key in ('submissionId', 'interactionId', 'runtimeGeneration', 'revision'))):
             raise ReceiptConflict('Interaction receipt does not match the submitted response')
+    if operation in NATIVE_QUEUE_MUTATIONS and accepted:
+        if receipt.get('kind') != 'mutation-applied' or receipt.get('threadId') != target or not receipt.get('itemId'):
+            raise ReceiptConflict('Queue receipt does not match the submitted session')
     if decoded:
         if decoded.kind == 'input-accepted' and operation != 'thread.turns':
             raise ReceiptConflict('This operation requires execution acceptance')
@@ -113,6 +117,8 @@ def dispatch_receipt_matches(receipt, submission_id, operation, target):
         return bool(receipt and identity(receipt, 'thread'))
     if operation in ('thread.goal', 'thread.ownership'):
         return bool(receipt and identity(receipt, 'thread') == target)
+    if operation in NATIVE_QUEUE_MUTATIONS:
+        return bool(receipt and receipt.get('itemId'))
     return decoded is not None
 
 

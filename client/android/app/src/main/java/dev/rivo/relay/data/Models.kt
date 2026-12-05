@@ -34,7 +34,18 @@ data class NativeTurnSettings(val turnId: String, val model: String? = null, val
     val status: String = "", val error: JSONObject? = null,
     val startedAt: Long? = null, val completedAt: Long? = null, val durationMs: Long? = null)
 data class NativeRequest(val key: String, val method: String, val params: JSONObject, val interaction: RuntimeInteraction? = null) { val rememberKey: Any get() = interaction?.identity ?: key }
-data class QueueTask(val id: String, val text: String, val status: String, val revision: Int, val error: String, val raw: JSONObject, val recoveryRequired: Boolean = false)
+data class QueueTask(val id: String, val text: String, val status: String, val revision: Int, val error: String, val raw: JSONObject, val recoveryRequired: Boolean = false) {
+    val nativeRevision: String get() = raw.string("nativeRevision")
+    val nativeClientId: String get() = raw.string("clientId")
+    val canEditNativeText: Boolean get() = raw.optBoolean("canEdit")
+    val canSteerNative: Boolean get() = raw.string("placement") == "queued"
+    val hasNativeAttachments: Boolean get() = raw.optBoolean("hasAttachments")
+    val nativeTextTruncated: Boolean get() = raw.optBoolean("textTruncated")
+
+    fun action(operation: String): JSONObject = JSONObject().put("operation", operation).put("itemId", id).apply {
+        if (nativeRevision.isNotBlank()) put("nativeRevision", nativeRevision) else put("revision", revision)
+    }
+}
 fun queueTask(j: JSONObject) = QueueTask(j.string("id"), j.string("text"), j.string("status"), j.optInt("revision"), j.string("error"), j, j.optBoolean("recoveryRequired"))
 data class SessionSnapshot(val id: String, val name: String, val status: String, val activeTurnId: String,
     val messages: List<NativeMessage>, val requests: List<NativeRequest>, val settings: JSONObject, val historyCursor: String? = null, val readOnly: Boolean = false, val queue: List<QueueTask> = emptyList(), val plan: JSONObject? = null, val tokenUsage: JSONObject? = null, val changes: List<JSONObject> = emptyList(), val updatedAt: Long = 0, val turnSettings: List<NativeTurnSettings> = emptyList(),

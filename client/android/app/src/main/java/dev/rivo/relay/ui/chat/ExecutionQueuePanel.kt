@@ -28,7 +28,7 @@ import kotlin.math.roundToInt
 @Composable
 fun ExecutionQueuePanel(threadId: String, tasks: List<QueueTask>, enabled: Boolean, canSteer: Boolean,
     onEdit: (QueueTask) -> Unit, onWithdraw: (QueueTask) -> Unit, onSteer: (QueueTask) -> Unit,
-    onReorder: (List<String>, List<String>) -> Unit) {
+    onReorder: (List<String>, List<String>) -> Unit, nativeQueue: Boolean = false, onView: (QueueTask) -> Unit = {}) {
     var expanded by rememberSaveable(threadId) { mutableStateOf(false) }
     var order by remember(tasks) { mutableStateOf(tasks) }
     var dragging by remember(threadId) { mutableStateOf<String?>(null) }
@@ -45,15 +45,17 @@ fun ExecutionQueuePanel(threadId: String, tasks: List<QueueTask>, enabled: Boole
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         shadowElevation = 2.dp) {
         Column(Modifier.animateContentSize().padding(bottom = 2.dp)) {
+            if (nativeQueue) Text("待发消息 · ${tasks.size}", modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Column(Modifier.heightIn(max = 220.dp).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
-                val visibleTasks = if (expanded) order else order.take(3)
+                val visibleTasks = if (nativeQueue || expanded) order else order.take(3)
                 visibleTasks.forEachIndexed { itemIndex, task ->
                     key(task.id) {
                         Row(Modifier.fillMaxWidth().testTag("queue_item_${task.id}")
                             .offset { IntOffset(0, if (dragging == task.id) offset.roundToInt() else 0) }.zIndex(if (dragging == task.id) 1f else 0f)
-                            .codexPanelSwipe(tasks.size, expanded, tasks.size > 3) { expanded = it }
-                            .pointerInput(task.id, enabled, tasks) {
-                                if (enabled && task.status == "waiting") detectDragGesturesAfterLongPress(
+                            .codexPanelSwipe(tasks.size, expanded, !nativeQueue && tasks.size > 3) { expanded = it }
+                            .pointerInput(task.id, enabled, tasks, nativeQueue) {
+                                if (enabled && !nativeQueue && task.status == "waiting") detectDragGesturesAfterLongPress(
                                     onDragStart = { dragging = task.id; offset = 0f },
                                     onDragCancel = { dragging = null; order = tasks; offset = 0f },
                                     onDragEnd = {
@@ -76,23 +78,32 @@ fun ExecutionQueuePanel(threadId: String, tasks: List<QueueTask>, enabled: Boole
                             Column(Modifier.weight(1f)) {
                                 val sending = task.status in setOf("submitting", "pending_accepted", "dispatching")
                                 val awaitingConfirmation = task.status in setOf("unknown", "pending_unknown")
+                                val preview = task.text.ifBlank { if (nativeQueue) "附件消息" else "附件任务" }
                                 if (awaitingConfirmation) ProvideTextStyle(MaterialTheme.typography.bodyMedium) {
-                                    ShimmeringStageText(task.text.ifBlank { "附件任务" },
+                                    ShimmeringStageText(preview,
                                         modifier = Modifier.testTag("queue_pending_${task.id}"),
                                         maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                } else Text(task.text.ifBlank { "附件任务" }, modifier = Modifier.pendingMessageShimmer(sending),
+                                } else Text(preview, modifier = Modifier.pendingMessageShimmer(sending),
                                     maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
                                 if (!sending && !awaitingConfirmation && task.status != "waiting") Text(
                                     if (task.status == "running") "执行中" else "执行未完成",
                                     style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                if (nativeQueue && task.raw.string("placement") == "steering") Text("已移至当前轮次",
+                                    style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                if (nativeQueue && task.text.isNotBlank() && task.hasNativeAttachments) Text("含附件",
+                                    style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
-                            if (task.status == "waiting" && canSteer) TextButton(onClick = { onSteer(task) },
-                                enabled = enabled && dragging == null && task.raw.string("mode") != "plan" && task.raw.optJSONObject("review") == null,
-                                contentPadding = PaddingValues(vertical = 8.dp), modifier = Modifier.width(48.dp).testTag("queue_steer_${task.id}")) { Text("引导", Modifier.fillMaxWidth(), textAlign = TextAlign.End) }
-                            if (task.status in setOf("waiting", "failed")) TextButton(onClick = { onEdit(task) }, enabled = enabled && dragging == null,
-                                contentPadding = PaddingValues(vertical = 8.dp), modifier = Modifier.width(48.dp).testTag("queue_edit_${task.id}")) { Text(if (canSteer) "编辑" else "撤回", Modifier.fillMaxWidth(), textAlign = TextAlign.End) }
-                            else if (task.status == "unknown") TextButton(onClick = { onWithdraw(task) }, enabled = enabled && dragging == null,
-                                contentPadding = PaddingValues(vertical = 8.dp), modifier = Modifier.width(48.dp)) { Text("移除", Modifier.fillMaxWidth(), textAlign = TextAlign.End) }
+                            if (nativeQueue) {
+                                if (task.nativeRevision.isNotBlank()) NativeQueueActions(task, enabled, canSteer, onView, onEdit, onWithdraw, onSteer)
+                            } else {
+                                if (task.status == "waiting" && canSteer) TextButton(onClick = { onSteer(task) },
+                                    enabled = enabled && dragging == null && task.raw.string("mode") != "plan" && task.raw.optJSONObject("review") == null,
+                                    contentPadding = PaddingValues(vertical = 8.dp), modifier = Modifier.width(48.dp).testTag("queue_steer_${task.id}")) { Text("引导", Modifier.fillMaxWidth(), textAlign = TextAlign.End) }
+                                if (task.status in setOf("waiting", "failed")) TextButton(onClick = { onEdit(task) }, enabled = enabled && dragging == null,
+                                    contentPadding = PaddingValues(vertical = 8.dp), modifier = Modifier.width(48.dp).testTag("queue_edit_${task.id}")) { Text(if (canSteer) "编辑" else "撤回", Modifier.fillMaxWidth(), textAlign = TextAlign.End) }
+                                else if (task.status == "unknown") TextButton(onClick = { onWithdraw(task) }, enabled = enabled && dragging == null,
+                                    contentPadding = PaddingValues(vertical = 8.dp), modifier = Modifier.width(48.dp)) { Text("移除", Modifier.fillMaxWidth(), textAlign = TextAlign.End) }
+                            }
                         }
                         if (itemIndex < visibleTasks.lastIndex) HorizontalDivider(Modifier.padding(start = 24.dp), color = MaterialTheme.colorScheme.outlineVariant)
                     }
@@ -100,5 +111,23 @@ fun ExecutionQueuePanel(threadId: String, tasks: List<QueueTask>, enabled: Boole
             }
         }
     }
+    }
+}
+
+@Composable
+private fun NativeQueueActions(task: QueueTask, enabled: Boolean, canSteer: Boolean,
+    onView: (QueueTask) -> Unit, onEdit: (QueueTask) -> Unit, onWithdraw: (QueueTask) -> Unit, onSteer: (QueueTask) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        TextButton(onClick = { open = true }, contentPadding = PaddingValues(vertical = 8.dp),
+            modifier = Modifier.width(48.dp).testTag("native_queue_actions_${task.id}")) { Text("管理") }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            DropdownMenuItem(text = { Text("查看消息") }, onClick = { open = false; onView(task) })
+            if (task.canEditNativeText) DropdownMenuItem(text = { Text("编辑文字") }, enabled = enabled,
+                onClick = { open = false; onEdit(task) })
+            if (task.canSteerNative && canSteer) DropdownMenuItem(text = { Text("移至当前轮次") }, enabled = enabled,
+                onClick = { open = false; onSteer(task) })
+            DropdownMenuItem(text = { Text("撤回消息") }, enabled = enabled, onClick = { open = false; onWithdraw(task) })
+        }
     }
 }

@@ -15,7 +15,8 @@ const MAX_IMAGES = 40 * 1024 * 1024;
 const IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 const MAX_EVENTS = 512;
 const MAX_EVENT_BYTES = 4 * 1024 * 1024;
-const LOCAL_REJECTIONS = new Set(['invalid_argument', 'unsupported', 'invalid_decision', 'stale_approval', 'body_too_large', 'turn_changed']);
+const MAX_QUEUE_EDIT = 16384;
+const LOCAL_REJECTIONS = new Set(['invalid_argument', 'unsupported', 'invalid_decision', 'stale_approval', 'body_too_large', 'turn_changed', 'dsh_queue_changed']);
 function failure(code, message) {
   return Object.assign(new Error(message), { code,
     ...(LOCAL_REJECTIONS.has(code) ? { certainty: 'rejected' } : {}) });
@@ -44,6 +45,23 @@ function string(value, name) {
   return value;
 }
 function record(value) { return value && typeof value === 'object' && !Array.isArray(value); }
+function queueRevision(generation, sessionId, item) {
+  const canonical = JSON.stringify(
+    [generation, sessionId, item.id, item.placement, item.rpcId, item.content],
+    (_, value) => record(value) ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value,
+  );
+  return createHash('sha256').update(canonical).digest('hex');
+}
+
+function queueTask(generation, sessionId, item) {
+  const text = item.content.filter(block => block.type === 'text').map(block => block.text).join('\n');
+  const hasAttachments = item.content.some(block => block.type !== 'text');
+  return { id: item.id, clientId: item.rpcId, placement: item.placement, status: 'waiting',
+    text: text.slice(0, MAX_QUEUE_EDIT), hasAttachments, textTruncated: text.length > MAX_QUEUE_EDIT,
+    canEdit: !hasAttachments && text.length <= MAX_QUEUE_EDIT,
+    nativeRevision: queueRevision(generation, sessionId, item) };
+}
+
 function integer(value, name, min = 0, max = Number.MAX_SAFE_INTEGER) {
   if (!Number.isSafeInteger(value) || value < min || value > max) throw failure('invalid_argument', `Invalid ${name}`);
   return value;
@@ -319,6 +337,7 @@ export class Bridge {
     this.updateRevision = 0;
     this.pending = new Map(); this.watched = new Map(); this.waiters = new Set();
     this.operations = new Map();
+    this.queueReceipts = new Map();
     this.lastPoll = -Infinity; this.closed = false;
     this.lifetime = new AbortController();
     this.peer = ctx.connection.createPeer({ principal: { kind: 'owner' }, interactions: 'none' });
@@ -406,6 +425,61 @@ export class Bridge {
     this.operations.set(sessionId, task);
     try { return await task; }
     finally { if (this.operations.get(sessionId) === task) this.operations.delete(sessionId); }
+  }
+  supportsQueue() {
+    return typeof this.ctx.sessionController?.updateQueue === 'function'
+      && typeof this.ctx.agents?.get === 'function' && typeof this.ctx.agents?.turnBoundaryOf === 'function';
+  }
+  async changeQueue(sessionId, params, signal) {
+    if (!this.supportsQueue()) throw failure('unsupported', 'DSH native queue is unavailable');
+    const requestId = string(params.requestId, 'requestId'), itemId = string(params.itemId, 'itemId');
+    const { operation, revision, text } = params;
+    if (!['edit', 'remove', 'steer'].includes(operation) || typeof revision !== 'string' || !/^[a-f0-9]{64}$/.test(revision)) {
+      throw failure('invalid_argument', 'Invalid DSH queue operation or revision');
+    }
+    if (operation === 'edit' && (typeof text !== 'string' || !text.trim() || text.length > MAX_QUEUE_EDIT)) {
+      throw failure('invalid_argument', 'Invalid DSH queue edit text');
+    }
+    const expectedTurn = operation === 'steer' ? integer(params.expectedTurn, 'expectedTurn', 1) : null;
+    return this.serialize(sessionId, signal, async () => {
+      const key = JSON.stringify([sessionId, requestId]);
+      const fingerprint = createHash('sha256').update(JSON.stringify([itemId, revision, operation, text, expectedTurn])).digest('hex');
+      const previous = this.queueReceipts.get(key);
+      if (previous) {
+        if (previous.fingerprint !== fingerprint) throw failure('invalid_argument', 'DSH queue request was already used');
+        return previous.receipt;
+      }
+      const agent = this.ctx.agents.get(sessionId);
+      const nextTurn = agent?.inbox?.nextTurn.find(message => message.id === itemId);
+      const message = nextTurn ?? agent?.inbox?.nextStep.find(message => message.id === itemId);
+      if (message?.source.kind !== 'user' || queueRevision(this.generation, sessionId, {
+        id: itemId, placement: nextTurn ? 'queued' : 'steering',
+        rpcId: message.source.rpcId, content: message.content,
+      }) !== revision) throw failure('dsh_queue_changed', 'DSH queue item is no longer pending or has changed');
+      if (operation === 'edit' && message.content.some(block => block.type !== 'text')) {
+        throw failure('invalid_argument', 'DSH queue edits cannot replace attachments');
+      }
+      if (expectedTurn !== null) {
+        const boundary = this.ctx.agents.turnBoundaryOf(agent.session);
+        if (!nextTurn || agent.status !== 'running' || !boundary || boundary.openTurnStartSeq === null
+            || boundary.lastTurn !== expectedTurn) throw failure('turn_changed', 'DSH active turn has changed');
+      }
+      const action = operation === 'edit' ? { kind: 'edit', content: [{ type: 'text', text }] } : { kind: operation };
+      // On a live agent DSH applies updateQueue before any await. Desktop writes
+      // cannot interleave between the inbox and turn checks and that mutation.
+      const result = await this.ctx.sessionController.updateQueue({ sessionId, itemId, action }).catch(error => {
+        if (error?.isDSHRemoteError === true && error.code === 'session/agent-busy'
+            && error.details?.reason === 'use subagent delivery for this child session') {
+          throw withCertainty(error, 'rejected', 'unsupported');
+        }
+        throw error;
+      });
+      if (result?.accepted !== true) throw failure('invalid_receipt', 'DSH returned no queue mutation acceptance');
+      const receipt = { accepted: true, sessionId, itemId, requestId };
+      this.queueReceipts.set(key, { fingerprint, receipt });
+      if (this.queueReceipts.size > MAX_EVENTS) this.queueReceipts.delete(this.queueReceipts.keys().next().value);
+      return receipt;
+    });
   }
   async selectModel(sessionId, value, signal) {
     let dispatched = false;
@@ -574,6 +648,7 @@ export class Bridge {
     if (!record(params)) throw failure('invalid_argument', 'params must be an object');
     if (method === 'status') return { connected: true, generation: this.generation, protocol: 1, supportedRuntimeVersion: '0.2.2-rc.5',
       capabilities: ['media.read', 'session.models', 'session.settings', 'attachments.images',
+        ...(this.supportsQueue() ? ['session.queue.native'] : []),
         ...(typeof this.ctx.get?.('planMode')?.set === 'function' ? ['session.plan'] : []),
         ...(typeof this.ctx.fileUploads?.uploadStream === 'function' ? ['files.upload'] : [])],
       limits: { maxAttachmentBytes: MAX_FILE, maxPromptImageBytes: MAX_IMAGES, maxImages: 20, maxMediaBytes: MAX_FILE } };
@@ -702,6 +777,11 @@ export class Bridge {
       }
       return this.ctx.sessionController.cancel({ sessionId });
     }
+    if (method === 'changeQueue') return this.changeQueue(sessionId, params, signal);
+    if (method === 'queueReceipt') {
+      const requestId = string(params.requestId, 'requestId');
+      return this.queueReceipts.get(JSON.stringify([sessionId, requestId]))?.receipt ?? { accepted: false };
+    }
     if (method === 'rename') return this.native('rename', { sessionId, title: string(params.title, 'title') }, signal);
     if (method === 'snapshot') {
       const readCursor = this.cursor;
@@ -711,15 +791,23 @@ export class Bridge {
         for (const key of ['beforeSeq', 'throughSeq']) if (params[key] !== undefined) request[key] = integer(params[key], key);
         page = await this.native('events', request, signal);
       } else page = await this.opening({ ...request, assistantStream: true }, signal);
-      const state = await this.native('state', { sessionId }, signal);
-      const selected = this.ctx.agents?.get(sessionId)?.model?.current() ?? page.projections?.values?.modelSelection?.next ?? null;
-      const live = this.ctx.agents?.get(sessionId), projectedPlan = page.projections?.values?.plan;
+      const { queue, ...state } = await this.native('state', { sessionId }, signal);
+      const live = this.ctx.agents?.get(sessionId);
+      const userMessageIds = new Set(
+        [...(live?.inbox?.nextTurn ?? []), ...(live?.inbox?.nextStep ?? [])]
+          .filter(message => message.source.kind === 'user').map(message => message.id),
+      );
+      const pendingQueue = this.supportsQueue() && params.beforeSeq === undefined && Array.isArray(queue) ? queue
+        .filter(item => userMessageIds.has(item.id) && ['queued', 'steering'].includes(item.placement))
+        .map(item => queueTask(this.generation, sessionId, item)) : [];
+      const selected = live?.model?.current() ?? page.projections?.values?.modelSelection?.next ?? null;
+      const projectedPlan = page.projections?.values?.plan;
       // The wire projection's pending is a change flag; the live service returns
       // the desired boolean. Normalize before presenting the shared settings.
       const plan = live && this.ctx.get?.('planMode')?.get ? this.ctx.get('planMode').get(live)
         : typeof projectedPlan?.active === 'boolean' ? { active: projectedPlan.active,
           ...(projectedPlan.pending === true ? { pending: !projectedPlan.active } : {}) } : null;
-      return { generation: this.generation, cursor: readCursor, page, state, selected, plan,
+      return { generation: this.generation, cursor: readCursor, page, state, selected, plan, queue: pendingQueue,
         media: mediaMetadata(page.records),
         requests: [...this.pending.values()].filter(p => p.value.sessionId === sessionId).map(p => p.value) };
     }

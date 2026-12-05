@@ -507,15 +507,18 @@ private fun ConnectedApp(node: NodeRuntime, error: String?, setError: (String?) 
                         val currentState = node.session.state.value
                         val current = currentState.snapshot
                         val id = threadId
+                        val nativeQueue = canOperateRuntime("session.queue.native")
                         if (current != null && id != null && currentState.id == id && current.id == id && !currentState.stale &&
-                            current.requests.isEmpty() && currentState.canCompose() && writable && canOperateRuntime("session.send") && (!current.shouldQueueInput || canOperateRuntime("session.queue"))) {
+                            (current.requests.isEmpty() || nativeQueue) && currentState.canCompose() && writable && canOperateRuntime("session.send") &&
+                            (!current.shouldQueueInput || nativeQueue || canOperateRuntime("session.queue"))) {
                             val queued = currentState.control().canOperate && current.shouldQueueInput
+                            val relayQueue = queued && !nativeQueue
                             val body = JSONObject().put("input", input)
-                            if (queued) body.put("operation", "enqueue")
+                            if (relayQueue) body.put("operation", "enqueue")
                             model?.let { body.put("model", it) }; effort?.let { body.put("effort", it) }; mode?.let { body.put("mode", it) }; serviceTier?.takeIf { canOperateRuntime("session.service_tier") }?.let { body.put("serviceTier", it) }
                             setError(null)
                             val sentDraft = node.conversations.captureDraftAsync(id)
-                            node.submissions.submit("/v1/threads/${encoded(id)}/" + if (queued) "queue" else "turns", body, if (queued) "加入队列" else "发送任务",
+                            node.submissions.submit("/v1/threads/${encoded(id)}/" + if (relayQueue) "queue" else "turns", body, if (queued) "加入队列" else "发送任务",
                                 prepared = { pending -> node.session.beginSubmission(id, pending.id, input, if (queued) "queue" else "turn") },
                                 beforeSend = { pending ->
                                     node.conversations.checkpointSentDraft(pending.id, id, sentDraft.await())
@@ -610,9 +613,12 @@ private fun ConnectedApp(node: NodeRuntime, error: String?, setError: (String?) 
                     }, onQueue = { body, accepted ->
                         val id = threadId
                         val current = node.session.state.value
-                        if (canOperateRuntime("session.queue") && id != null && current.id == id && !current.stale && current.canQueueOperation(body.string("operation")) && writable) node.submissions.submit("/v1/threads/${encoded(id)}/queue", body, "更新执行队列",
+                        val nativeQueue = body.has("nativeRevision")
+                        val capability = if (nativeQueue) "session.queue.native" else "session.queue"
+                        if (canOperateRuntime(capability) && id != null && current.id == id && !current.stale && current.canQueueOperation(body.string("operation")) &&
+                            (!nativeQueue || current.control().canOperate) && writable) node.submissions.submit("/v1/threads/${encoded(id)}/queue", body, "更新待发消息",
                             prepared = { pending ->
-                                if (body.string("operation") == "steer") current.snapshot?.queue?.firstOrNull { it.id == body.string("itemId") }?.let { task ->
+                                if (!nativeQueue && body.string("operation") == "steer") current.snapshot?.queue?.firstOrNull { it.id == body.string("itemId") }?.let { task ->
                                     task.raw.optJSONArray("input")?.let { input -> node.session.beginSubmission(id, pending.id, input, "guidance", task.id) }
                                 }
                             }, beforeSend = { pending -> node.session.persistSubmission(pending.id) }) {

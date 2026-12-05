@@ -41,6 +41,73 @@ test('snapshot uses official follow opening and cancels its temporary subscripti
   assert.equal(snapshot.generation, bridge.generation);
 });
 
+test('native queue snapshot and guarded edits, steering and withdrawal share the live inbox', async t => {
+  const { bridge, ctx, listeners } = fixture(); t.after(() => bridge.close());
+  const text = text => [{ type: 'text', text }];
+  const user = (id, rpcId, content) => ({ id, source: { kind: 'user', rpcId }, content });
+  const agent = { session: { id: 's' }, status: 'running', inbox: {
+    nextTurn: [user('desktop', undefined, text('desktop message')), user('mobile', 'submit-mobile', text('before')),
+      user('attachment', 'submit-file', [{ type: 'image', attachment: { attachmentId: 'native-only' } }])],
+    nextStep: [{ id: 'system', source: { kind: 'system' }, content: text('internal') }],
+  } };
+  let turn = 8, mutations = 0;
+  ctx.agents = { get: id => id === 's' ? agent : undefined, turnBoundaryOf: () => ({ lastTurn: turn, openTurnStartSeq: 4 }) };
+  ctx.typertGateway.invoke = async ({ method }) => {
+    assert.equal(method, 'state');
+    const queue = ['nextTurn', 'nextStep'].flatMap(phase => agent.inbox[phase].map(
+      ({ id, source, content }) => ({ id, rpcId: source.rpcId,
+        content: content.map(block => Object.fromEntries(Object.entries(block).reverse())),
+        placement: phase === 'nextTurn' ? 'queued' : source.kind === 'user' ? 'steering' : 'context' }),
+    ));
+    return { cursor: 7, running: true, queue };
+  };
+  ctx.sessionController = { async updateQueue({ sessionId, itemId, action }) {
+    assert.equal(sessionId, 's');
+    const list = agent.inbox.nextTurn.some(message => message.id === itemId) ? agent.inbox.nextTurn : agent.inbox.nextStep;
+    const index = list.findIndex(message => message.id === itemId);
+    assert.notEqual(index, -1);
+    if (action.kind === 'edit') list[index] = { ...list[index], content: action.content };
+    else {
+      const [message] = list.splice(index, 1);
+      if (action.kind === 'steer') agent.inbox.nextStep.push(message);
+    }
+    listeners.get('session/event')(agent.session, { type: 'agent/inbox/spliced', seq: ++mutations });
+    return { accepted: true };
+  } };
+  assert.ok((await bridge.rpc('status')).capabilities.includes('session.queue.native'));
+  const snapshot = () => bridge.rpc('snapshot', { sessionId: 's' });
+  const read = await snapshot(), [desktop, mobile, attachment] = read.queue;
+  assert.deepEqual(read.queue.map(row => row.id), ['desktop', 'mobile', 'attachment']);
+  assert.equal(desktop.canEdit, true);
+  assert.equal(mobile.clientId, 'submit-mobile');
+  assert.equal(attachment.hasAttachments, true);
+  assert.equal(attachment.canEdit, false);
+  assert.ok(!JSON.stringify(read).includes('native-only'));
+  const change = (row, action, options = {}) => bridge.rpc('changeQueue', {
+    sessionId: 's', itemId: row.id, revision: row.nativeRevision, operation: action, ...options,
+  });
+  const edit = { requestId: 'edit', text: 'after' };
+  const receipt = await change(mobile, 'edit', edit);
+  assert.deepEqual(await change(mobile, 'edit', edit), receipt);
+  assert.deepEqual(await bridge.rpc('queueReceipt', { sessionId: 's', requestId: 'edit' }), receipt);
+  assert.deepEqual(await bridge.rpc('queueReceipt', { sessionId: 'other', requestId: 'edit' }), { accepted: false });
+  assert.equal(mutations, 1);
+  const edited = (await snapshot()).queue[1];
+  assert.equal(edited.text, 'after');
+  assert.notEqual(edited.nativeRevision, mobile.nativeRevision);
+  await assert.rejects(change(mobile, 'remove', { requestId: 'stale' }), { code: 'dsh_queue_changed', certainty: 'rejected' });
+  await assert.rejects(change(attachment, 'edit', { requestId: 'drop-image', text: 'text' }), { code: 'invalid_argument' });
+  turn++;
+  await assert.rejects(change(edited, 'steer', { requestId: 'old-turn', expectedTurn: 8 }), { code: 'turn_changed' });
+  await change(edited, 'steer', { requestId: 'steer', expectedTurn: 9 });
+  assert.equal((await snapshot()).queue.at(-1).placement, 'steering');
+  await change(attachment, 'remove', { requestId: 'remove' });
+  agent.inbox.nextTurn.shift(); // Desktop consumed its first pending message.
+  await assert.rejects(change(desktop, 'remove', { requestId: 'started' }), { code: 'dsh_queue_changed' });
+  assert.deepEqual((await snapshot()).queue.map(row => row.id), ['mobile']);
+  assert.equal((await bridge.poll(bridge.generation, 0)).events.length, 3);
+});
+
 test('event gaps and a replacement generation demand a baseline reset', async t => {
   const { bridge } = fixture(); t.after(() => bridge.close());
   assert.equal((await bridge.poll('old', 0)).reset, true);

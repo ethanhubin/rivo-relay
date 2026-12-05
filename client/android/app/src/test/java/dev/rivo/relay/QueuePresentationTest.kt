@@ -20,4 +20,16 @@ class QueuePresentationTest {
         assertTrue(projectedPendingQueue(native, listOf(message)).isEmpty())
         assertEquals(listOf("real"), projectedSessionMessages(native, listOf(message)).map { it.id })
     }
+
+    @Test fun nativeQueueSupersedesPendingMessageByClientIdentity() {
+        val queue = JSONObject("""{"id":"native-id","clientId":"client-id","text":"edited","status":"waiting","nativeRevision":"version","canEdit":true,"placement":"queued"}""")
+        val snapshot = sessionSnapshot(JSONObject("""{"thread":{"id":"t","turns":[]}}""")
+            .put("queue", org.json.JSONArray().put(queue)))
+        val message = PendingNativeMessage("client-id", "client-id", "t", emptyList(), delivery = "accepted")
+        assertTrue(projectedSessionMessages(snapshot, listOf(message)).isEmpty())
+        assertTrue(projectedPendingQueue(snapshot, listOf(message.copy(kind = "queue"))).isEmpty())
+        assertEquals("version", snapshot.queue.single().action("edit").getString("nativeRevision"))
+        assertFalse(snapshot.queue.single().action("edit").has("revision"))
+        assertFalse(RuntimeCapabilities.Legacy.allows("session.queue.native"))
+    }
 }

@@ -356,20 +356,22 @@ class SessionController(private val api: RelayApi, private val scope: CoroutineS
         val candidates = if (pendingLoaded) pendingByThread[id].orEmpty().mapTo(hashSetOf()) { it.clientId } else clientIds
         val persistedClients = if (snapshot.nativeReady) clientIds.intersect(candidates) else emptySet()
         val queueIds = snapshot.queue.map { it.id }.toSet()
+        val nativeQueuedClients = snapshot.queue.map { it.nativeClientId }.filter(String::isNotBlank).toSet()
         // A fresh head owns the complete queue. An accepted item may already have
         // completed or been withdrawn elsewhere; history pages cannot prove that.
         val retiredQueueIds = queueIds + pendingByThread[id].orEmpty().filter {
             authoritativeQueue && it.kind == "queue" && it.delivery == "accepted"
         }.map { it.clientId }
-        val newlyPersisted = persistedClients - changedPendingClients
-        if (!pendingLoaded) changedPendingClients += persistedClients
+        val confirmedClients = persistedClients + nativeQueuedClients
+        val newlyPersisted = confirmedClients - changedPendingClients
+        if (!pendingLoaded) changedPendingClients += confirmedClients
         store?.enqueueRemovePendingMessages(newlyPersisted)
         pendingByThread[id].orEmpty().filter { it.kind == "queue" && it.clientId in retiredQueueIds }.forEach {
             if (!pendingLoaded) changedPendingClients += it.clientId
             store?.enqueueRemovePendingMessages(setOf(it.clientId))
         }
         pendingByThread[id] = pendingByThread[id].orEmpty().filterNot {
-            it.clientId in persistedClients || it.kind == "queue" && it.clientId in retiredQueueIds
+            it.clientId in confirmedClients || it.kind == "queue" && it.clientId in retiredQueueIds
         }
         publishPending(id)
     }
