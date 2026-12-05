@@ -829,7 +829,8 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
                 }, onEffort = { selectedEffort = it },
                 onSandbox = { selectedSandbox = it ?: "inherit" },
                 onApproval = { selectedApproval = it ?: "inherit" }, workspace = pendingWorkspace.takeIf { (capabilities.allows("workspace.manage") && capabilities.allows("project.git")) },
-                capabilities = capabilities, serviceTier = selectedServiceTier, defaultSettings = defaultSettings, onSaveDefaults = onSaveDefaults)
+                capabilities = capabilities, serviceTier = selectedServiceTier, onServiceTier = { selectedServiceTier = it },
+                defaultSettings = defaultSettings, onSaveDefaults = onSaveDefaults)
         }
         MessageComposer(
             tokenUsage = snapshot?.tokenUsage, contextThreadId = state.id,

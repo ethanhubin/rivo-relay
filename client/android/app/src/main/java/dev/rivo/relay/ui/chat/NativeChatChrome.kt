@@ -271,7 +271,7 @@ internal fun NewSessionSettings(models: List<JSONObject>, model: String?, effort
     sandbox: String?, approval: String?, enabled: Boolean, permissionsEditable: Boolean,
     onModel: (String?) -> Unit, onEffort: (String?) -> Unit,
     onSandbox: (String?) -> Unit, onApproval: (String?) -> Unit, workspace: (@Composable () -> Unit)? = null,
-    serviceTier: String? = null, defaultSettings: JSONObject? = null, onSaveDefaults: ((JSONObject) -> Unit)? = null, capabilities: RuntimeCapabilities = RuntimeCapabilities.Legacy) {
+    serviceTier: String?, onServiceTier: (String?) -> Unit, defaultSettings: JSONObject? = null, onSaveDefaults: ((JSONObject) -> Unit)? = null, capabilities: RuntimeCapabilities = RuntimeCapabilities.Legacy) {
     val capability = models.firstOrNull { it.string("model").ifBlank { it.string("id") } == model }
     val efforts = capability?.objects("supportedReasoningEfforts").orEmpty()
         .map { it.string("reasoningEffort") }.filter(String::isNotBlank)
@@ -305,6 +305,12 @@ internal fun NewSessionSettings(models: List<JSONObject>, model: String?, effort
                     HorizontalDivider(Modifier.padding(horizontal = 16.dp))
                     SettingsPanelRow("思考强度", effort ?: "沿用节点默认",
                         efforts.map { it to it }, enabled, "new_session_effort", onEffort)
+                    if (capabilities.supports("session.service_tier")) {
+                        HorizontalDivider(Modifier.padding(horizontal = 16.dp))
+                        val tiers = listOf("priority" to "开启", "default" to "关闭")
+                        SettingsPanelRow("快速模式", tiers.firstOrNull { it.first == serviceTier }?.second ?: "沿用节点默认",
+                            tiers, enabled && capabilities.allows("session.service_tier"), "new_session_service_tier", onServiceTier)
+                    }
                     if (capabilities.supports("session.permissions")) {
                         HorizontalDivider(Modifier.padding(horizontal = 16.dp))
                         SettingsPanelRow("权限模式", approvalSettingLabel(null, true, approval),
