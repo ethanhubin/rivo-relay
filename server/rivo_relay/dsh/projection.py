@@ -18,16 +18,20 @@ def _sources(session_id, seq, media):
             raise CodexError('DSH 图片定位无效', code='dsh_protocol')
         if entry.get('eventSeq') != seq:
             continue
-        block, image = entry.get('blockIndex'), entry.get('imageIndex')
-        if type(block) is not int or block < 0 or type(image) is not int or image < 0:
-            raise CodexError('DSH 图片定位无效', code='dsh_protocol')
-        value = {**entry, 'url': source_url(session_id, seq, block, image,
+        video = entry.get('mediaType') == 'video/mp4'
+        index_field = 'videoIndex' if video else 'imageIndex'
+        block, index = entry.get('blockIndex'), entry.get(index_field)
+        if (type(block) is not int or block < 0 or type(index) is not int or index < 0
+                or video and (entry.get('kind') != 'markdown' or 'imageIndex' in entry)
+                or not video and 'videoIndex' in entry):
+            raise CodexError('DSH 媒体定位无效', code='dsh_protocol')
+        value = {**entry, 'url': source_url(session_id, seq, block, index,
                     media_type=entry.get('mediaType'), name=entry.get('name'))}
-        if any(previous['imageIndex'] == image for previous in sources.get(block, [])):
-            raise CodexError('DSH 图片定位重复', code='dsh_protocol')
+        if any(previous.get(index_field) == index for previous in sources.get(block, [])):
+            raise CodexError('DSH 媒体定位重复', code='dsh_protocol')
         sources.setdefault(block, []).append(value)
     for values in sources.values():
-        values.sort(key=lambda entry: entry['imageIndex'])
+        values.sort(key=lambda entry: (entry.get('imageIndex', -1), entry.get('videoIndex', -1)))
     return sources
 
 

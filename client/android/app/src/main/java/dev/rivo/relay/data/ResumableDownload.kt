@@ -23,7 +23,7 @@ internal object ResumableDownload {
     private fun validator(value: String?) = value?.takeIf { it.startsWith('"') && it.endsWith('"') && it.length <= 1024 }
 
     suspend fun get(directory: File, scope: String, source: String, client: OkHttpClient,
-                    request: Request, progress: (Long, Long) -> Unit): File {
+                    request: Request, nodeErrors: Boolean = false, progress: (Long, Long) -> Unit): File {
         require(request.method == "GET")
         // A download can safely try the next resolved address after a broken socket.
         // This client is never used for native mutations or submission replay.
@@ -55,7 +55,7 @@ internal object ResumableDownload {
                     val etag = validator(saved?.optString("etag"))
                     val builder = request.newBuilder().header("Accept-Encoding", "identity")
                     if (offset > 0 && etag != null) builder.header("Range", "bytes=$offset-").header("If-Range", etag)
-                    val retry = transfer(reader, builder.build(), part, metadata, offset, etag, progress)
+                    val retry = transfer(reader, builder.build(), part, metadata, offset, etag, nodeErrors, progress)
                     if (!retry) {
                         val published = if (part.isFile) {
                             val target = File(directory, "$key.${UUID.randomUUID()}.complete")
@@ -80,7 +80,7 @@ internal object ResumableDownload {
     }
 
     private suspend fun transfer(client: OkHttpClient, request: Request, part: File, metadata: File,
-                                 offset: Long, previousTag: String?, progress: (Long, Long) -> Unit): Boolean {
+                                 offset: Long, previousTag: String?, nodeErrors: Boolean, progress: (Long, Long) -> Unit): Boolean {
         val finished = CompletableDeferred<Unit>()
         try {
             return suspendCancellableCoroutine { continuation ->
@@ -100,7 +100,14 @@ internal object ResumableDownload {
                                 if (offset > 0 && total == offset && tag != null && tag == previousTag) return@use false
                                 return@use true
                             }
-                            if (!reply.isSuccessful) throw IOException("下载失败：HTTP ${reply.code}")
+                            if (!reply.isSuccessful) {
+                                val error = if (nodeErrors) runCatching {
+                                    JSONObject(reply.peekBody(4096).string()).optJSONObject("error")
+                                }.getOrNull() else null
+                                val message = error?.optString("message")?.takeIf(String::isNotBlank)
+                                    ?: "下载失败：HTTP ${reply.code}"
+                                throw ApiException(reply.code, error?.optString("code").orEmpty(), message)
+                            }
                             val body = reply.body ?: throw IOException("文件内容为空")
                             val range = Regex("bytes (\\d+)-(\\d+)/(\\d+)").matchEntire(reply.header("Content-Range").orEmpty())
                             val start = range?.groupValues?.get(1)?.toLongOrNull()

@@ -25,7 +25,7 @@ internal object PublicUpdateLink {
         val sha = digest(source) ?: return null
         val reader = client.newBuilder().followRedirects(false).followSslRedirects(false).build()
         val file = ResumableDownload.get(directory, "public-update", source, reader,
-            Request.Builder().url(source).build(), progress)
+            Request.Builder().url(source).build(), progress = progress)
         val hash = withContext(Dispatchers.IO) {
             val digest = MessageDigest.getInstance("SHA-256")
             file.inputStream().use { input ->

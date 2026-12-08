@@ -34,17 +34,16 @@ class ModelPickerUiTest {
             .put("displayName", "$name · $source")
     }
 
-    @Test fun currentModelStaysVisibleAndSearchPreservesProviderIdentity() {
+    @Test fun checkmarkFollowsSelectedProviderForModelsWithTheSameName() {
         val api = model("deepseek-api", "flash", "DeepSeek-V4.1-Flash", "DeepSeek API")
         val account = model("deepseek-account", "flash", "DeepSeek-V4.1-Flash", "DeepSeek Account")
-        val qwen = model("qwen", "qwen6", "Qwen4 35B A3B · UD-Q6_K · 512K", "Qwen4 35B")
         val options = listOf(
             api,
             model("deepseek-api", "pro", "DeepSeek-V4-Pro", "DeepSeek API"),
             account,
             model("deepseek-account", "pro", "DeepSeek-V4-Pro", "DeepSeek Account"),
             model("qwen-flash", "flash", "Qwen3.8 Flash Next · IQ3_S · 262K · 均衡", "Qwen3.8 Flash Next"),
-            qwen,
+            model("qwen", "qwen6", "Qwen4 35B A3B · UD-Q6_K · 512K", "Qwen4 35B"),
             model("qwen", "qwen4", "Qwen4 35B A3B · IQ4_XS · 512K", "Qwen4 35B"),
             model("qwen", "qwen4-open", "Qwen4 35B A3B OpenUncensored · IQ4_XS · 256K · 预留 10 GiB", "Qwen4 35B"),
         )
@@ -69,25 +68,20 @@ class ModelPickerUiTest {
         compose.onNodeWithTag("conversation_configuration", useUnmergedTree = true)
             .assertTextEquals("DeepSeek-V4.1-Flash · DeepSeek API")
         compose.onNodeWithTag("conversation_status").performClick()
-        compose.onNodeWithTag("composer_model").assertTextContains("当前模型").performClick()
-        compose.onNode(hasText("DeepSeek API") and hasAnyAncestor(hasTestTag("model_picker_current"))).assertIsDisplayed()
-        compose.onNodeWithTag("composer_model_${api.getString("model")}").assertIsSelected()
+        val field = compose.onNodeWithTag("composer_model")
+        val apiRow = compose.onNodeWithTag("composer_model_${api.getString("model")}")
+        val accountRow = compose.onNodeWithTag("composer_model_${account.getString("model")}")
+
+        field.assertTextContains("DeepSeek-V4.1-Flash · DeepSeek API").performClick()
+        apiRow.assertIsSelected()
+        accountRow.assertIsNotSelected()
         evidence("model-picker")
 
-        compose.onNodeWithTag("model_picker_list")
-            .performScrollToNode(hasText("Qwen4 35B A3B OpenUncensored"))
-        compose.onNode(hasText("DeepSeek API") and hasAnyAncestor(hasTestTag("model_picker_current"))).assertIsDisplayed()
-
-        val search = compose.onNodeWithTag("model_picker_search")
-        search.performClick().performTextInput("512k ud-q6_k")
-        compose.onNodeWithTag("composer_model_${qwen.getString("model")}").assertIsDisplayed()
-        compose.onNodeWithTag("composer_model_${api.getString("model")}").assertDoesNotExist()
-        compose.onNode(hasText("DeepSeek API") and hasAnyAncestor(hasTestTag("model_picker_current"))).assertIsDisplayed()
-
-        search.performTextReplacement("deepseek account flash")
-        compose.onNodeWithTag("composer_model_${account.getString("model")}").performClick()
+        accountRow.performClick()
         compose.onNodeWithTag("model_picker").assertDoesNotExist()
-        compose.onNodeWithTag("composer_model").assertTextContains("DeepSeek-V4.1-Flash · DeepSeek Account")
+        field.assertTextContains("DeepSeek-V4.1-Flash · DeepSeek Account").performClick()
+        apiRow.assertIsNotSelected()
+        accountRow.assertIsSelected()
         compose.runOnIdle { assertEquals(account.getString("model"), submittedModel) }
     }
 

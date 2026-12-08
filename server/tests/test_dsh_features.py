@@ -19,7 +19,7 @@ from rivo_relay.dsh.models import catalog, model_id, selection
 from rivo_relay.dsh.projection import project
 from rivo_relay.dsh.uploads import UploadStore
 import test_dsh
-from test_dsh import FakeBridge, event
+from test_dsh import BridgeFailure, FakeBridge, event
 
 
 class FeaturesBridge(FakeBridge):
@@ -29,6 +29,8 @@ class FeaturesBridge(FakeBridge):
         self.selected = {'provider': 'provider-a', 'model': 'reasoner', 'reasoningEffort': 'high'}
         self.calls, self.uploads = [], []
         self.raw = png()
+        self.media_type = 'image/png'
+        self.media_missing = False
         self.media = []
 
     def rpc(self, method, params):
@@ -49,8 +51,10 @@ class FeaturesBridge(FakeBridge):
             self.uploads.append(params)
             return {'receiptId': 'receipt-' + str(len(self.uploads)), 'file': {'name': params['name']}}
         if method == 'media':
+            if self.media_missing:
+                raise BridgeFailure({'code': 'media_not_found', 'message': 'private path', 'certainty': 'rejected'})
             return {'generation': self.generation, 'data': base64.b64encode(self.raw).decode(),
-                    'sha256': hashlib.sha256(self.raw).hexdigest(), 'size': len(self.raw), 'mediaType': 'image/png'}
+                    'sha256': hashlib.sha256(self.raw).hexdigest(), 'size': len(self.raw), 'mediaType': self.media_type}
         return super().rpc(method, params)
 
 
@@ -335,3 +339,37 @@ class DshFeatureHttpTests(RelayHTTPFixture, unittest.TestCase):
             connection.close()
         status, _, _ = self.request('GET', '/v1/files?path=/etc/passwd', token=self.token)
         self.assertEqual(409, status)
+
+    def test_history_mp4_link_opens_through_dsh_when_general_files_are_unsupported(self):
+        local = '/workspace/演示 视频.mp4'
+        markdown = f'[播放视频](<{local}>)'
+        self.bridge.events[2]['data']['message']['content'] = [{'type': 'text', 'text': markdown}]
+        self.bridge.features.append('media.video')
+        self.app.backend._refresh_status()
+        self.bridge.media = [{'eventSeq': 2, 'blockIndex': 0, 'videoIndex': 0, 'kind': 'markdown',
+                              'mediaType': 'video/mp4', 'start': markdown.index(local), 'end': markdown.index(local) + len(local)}]
+        self.bridge.raw = bytes.fromhex('000000186674797069736f6d0000020069736f6d61766331')
+        self.bridge.media_type = 'video/mp4'
+        status, snapshot, _ = self.request('GET', '/v1/threads/s', token=self.token)
+        source = source_url('s', 2, 0, media_type='video/mp4')
+        self.assertEqual(200, status)
+        self.assertEqual(f'[播放视频](<{source}>)', snapshot['thread']['turns'][0]['items'][1]['text'])
+        self.assertTrue(any(params.get('includeVideo') is True for method, params in self.bridge.calls if method == 'snapshot'))
+        self.assertFalse(snapshot['capabilities']['operations']['files.read']['available'])
+        path = '/v1/media/content?source=' + quote(source, safe='')
+        connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=4)
+        try:
+            with patch.object(self.app.media, 'fetch_public', side_effect=AssertionError('virtual media must never use network')):
+                connection.request('GET', path, headers={'Authorization': 'Bearer ' + self.token, 'Range': 'bytes=1-8'})
+                response = connection.getresponse()
+                self.assertEqual(206, response.status)
+                self.assertEqual('video/mp4', response.getheader('Content-Type'))
+                self.assertEqual(self.bridge.raw[1:9], response.read())
+        finally:
+            connection.close()
+        self.assertIn(('media', {'sessionId': 's', 'eventSeq': 2, 'blockIndex': 0, 'videoIndex': 0}), self.bridge.calls)
+        self.bridge.media_missing = True
+        status, body, _ = self.request('GET', path, token=self.token)
+        self.assertEqual(404, status)
+        self.assertEqual('media_not_found', body['error']['code'])
+        self.assertEqual('DSH 主机找不到链接指向的视频文件', body['error']['message'])

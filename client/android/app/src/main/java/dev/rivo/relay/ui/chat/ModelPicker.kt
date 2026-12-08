@@ -4,7 +4,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material3.*
@@ -14,7 +13,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
@@ -86,7 +84,7 @@ internal fun ModelPickerField(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text("当前模型", style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+                Text("模型", style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
                 Text(
                     current.identityLabel, style = MaterialTheme.typography.bodyMedium,
                     maxLines = 2, overflow = TextOverflow.Ellipsis,
@@ -98,7 +96,7 @@ internal fun ModelPickerField(
     }
 
     if (open && enabled) {
-        ModelPickerSheet(options, current, currentId, tag, catalogNotice, onDismiss = { open = false }) { id ->
+        ModelPickerSheet(options, currentId, tag, catalogNotice, onDismiss = { open = false }) { id ->
             open = false
             onSelect(id)
         }
@@ -109,21 +107,13 @@ internal fun ModelPickerField(
 @Composable
 private fun ModelPickerSheet(
     options: List<Pair<String, ModelDisplay>>,
-    current: ModelDisplay,
     currentId: String?,
     tag: String,
     catalogNotice: String?,
     onDismiss: () -> Unit,
     onSelect: (String) -> Unit,
 ) {
-    var query by remember { mutableStateOf("") }
-    val words = query.trim().split(Regex("\\s+")).filter(String::isNotBlank)
-    val groups = options.filter { (_, model) ->
-        val searchable = "${model.identityLabel} ${model.details}"
-        words.all { searchable.contains(it, ignoreCase = true) }
-    }.groupBy { it.second.provider }
-    val searchVisible = options.size >= 8 || query.isNotEmpty()
-    val listState = rememberLazyListState()
+    val groups = remember(options) { options.groupBy { it.second.provider } }
     val colors = MaterialTheme.colorScheme
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -131,10 +121,7 @@ private fun ModelPickerSheet(
         containerColor = colors.surfaceContainerLow,
         modifier = Modifier.testTag("model_picker"),
     ) {
-        Column(
-            (if (searchVisible) Modifier.fillMaxHeight(.84f) else Modifier)
-                .fillMaxWidth().imePadding(),
-        ) {
+        Column(Modifier.fillMaxWidth()) {
             Row(
                 Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -143,49 +130,15 @@ private fun ModelPickerSheet(
                 Text("选择模型", Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge)
                 TextButton(onClick = onDismiss) { Text("关闭") }
             }
-            Surface(
-                Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp).testTag("model_picker_current"),
-                shape = MaterialTheme.shapes.small,
-                color = colors.surfaceContainerHighest,
-            ) {
-                Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text("当前模型", style = MaterialTheme.typography.labelMedium, color = colors.tertiary)
-                    Text(current.name, style = MaterialTheme.typography.titleSmall)
-                    val details = listOf(current.provider, current.details).filter(String::isNotBlank).joinToString(" · ")
-                    if (details.isNotEmpty()) Text(details, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                }
-            }
-            if (searchVisible) {
-                val iconColor = colors.onSurfaceVariant
-                OutlinedTextField(
-                    value = query,
-                    onValueChange = { query = it },
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp).testTag("model_picker_search"),
-                    shape = MaterialTheme.shapes.small,
-                    placeholder = { Text("搜索模型、来源或规格") },
-                    leadingIcon = {
-                        Canvas(Modifier.size(20.dp)) {
-                            val center = Offset(size.width * .42f, size.height * .42f)
-                            drawCircle(iconColor, size.width * .26f, center, style = Stroke(1.7.dp.toPx()))
-                            drawLine(iconColor, Offset(size.width * .63f, size.height * .63f),
-                                Offset(size.width * .86f, size.height * .86f), 1.7.dp.toPx(), StrokeCap.Round)
-                        }
-                    },
-                    trailingIcon = if (query.isBlank()) null else ({ TextButton(onClick = { query = "" }) { Text("清除") } }),
-                    singleLine = true,
-                )
-                LaunchedEffect(query) { if (groups.isNotEmpty()) listState.scrollToItem(0) }
-            }
             if (groups.isEmpty()) {
                 Text(
-                    if (options.isEmpty()) catalogNotice ?: "暂未取得可用模型" else "没有匹配的模型",
+                    catalogNotice ?: "暂未取得可用模型",
                     Modifier.padding(horizontal = 20.dp, vertical = 24.dp),
                     style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant,
                 )
             } else {
                 LazyColumn(
-                    Modifier.fillMaxWidth().weight(1f, fill = searchVisible).selectableGroup().testTag("model_picker_list"),
-                    state = listState,
+                    Modifier.fillMaxWidth().weight(1f, fill = false).selectableGroup().testTag("model_picker_list"),
                     contentPadding = PaddingValues(start = 20.dp, top = 4.dp, end = 20.dp, bottom = 16.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {

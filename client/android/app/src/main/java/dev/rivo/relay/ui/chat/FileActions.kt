@@ -173,7 +173,7 @@ internal suspend fun cacheFileSource(context: Context, source: String,
             ?.let { return@withContext it }
     }
     if (isHttpWebLink(source)) return@withContext ResumableDownload.get(File(context.cacheDir, "downloads"), "public", source,
-        publicFileClient, Request.Builder().url(source).build(), progress)
+        publicFileClient, Request.Builder().url(source).build(), progress = progress)
     if (!source.startsWith("data:") && nativeCache != null) return@withContext nativeCache(source, progress)
     val directory = File(context.cacheDir, "previews").apply { mkdirs() }
     directory.listFiles()?.filter { System.currentTimeMillis() - it.lastModified() > TimeUnit.DAYS.toMillis(1) }?.forEach { it.delete() }
