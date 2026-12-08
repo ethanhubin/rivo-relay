@@ -1,6 +1,6 @@
 # Rivo Relay for DeepSeek Harness
 
-`rivo-dsh-bridge` 为 DeepSeek Harness `0.2.2-rc.5` 提供 Rivo Relay 插件。打开「插件 → Rivo Relay」配置本机连接、查看状态并生成直连配对二维码。
+`rivo-dsh-bridge` 为 DeepSeek Harness `0.2.3-alpha.4` 提供 Rivo Relay 插件。打开「插件 → Rivo Relay」配置本机连接、查看状态并生成直连配对二维码。
 
 ## 安装与配对
 
@@ -8,7 +8,7 @@
 # 在 Rivo Relay 仓库根目录打包
 npm pack ./integrations/rivo-dsh-bridge
 # 选择实际运行的 DSH profile，例如 desktop 或 web
-dsh plugin --profile desktop add /absolute/path/to/rivo-dsh-bridge-0.2.1.tgz
+dsh plugin --profile desktop add /absolute/path/to/rivo-dsh-bridge-0.2.2.tgz
 ```
 
 从旧版迁移时，先在当前 profile 停用之前手动加载的 `index.mjs` 行，释放其桥接 socket。安装后在 DSH 插件页确认 Rivo Relay 已启用。

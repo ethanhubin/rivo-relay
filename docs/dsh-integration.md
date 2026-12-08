@@ -2,7 +2,7 @@
 
 本方案让 Rivo 节点连接正在运行的 DSH Web/Desktop Host，Android 继续使用原有节点、项目、会话和审批界面。DSH 保持历史与执行权威，Rivo 负责扫码鉴权、移动显示和提交核对。一个验证节点使用独立的 Rivo workspace 与端口，避免替换现有 Codex 节点。
 
-当前源码适配目标为 `0.2.2-rc.5`。2026-11-20 核对本机安装版本与官方 nightly feed 一致，运行中的旧桥仍声明 rc.2；本轮未部署源码或发布 APK。初次扫码与模拟器验收见 [rc.1 验证记录](../验证记录/DSH-Integration-2026-11-11/README.md)；此前 rc.2 的真实 HTTP 聊天、审批及更新前空闲核验见[验证记录](../验证记录/DSH-Update-Readiness-2026-11-11/README.md)，不能替代 rc.5 完整闭环验收。
+当前插件 `0.2.2` 适配 DeepSeek Harness `0.2.3-alpha.4`。使用旧版 DSH 的节点可继续使用与其版本匹配的桥接包。此前验收见 [rc.1 扫码与模拟器验证](../验证记录/DSH-Integration-2026-11-11/README.md)和 [rc.2 聊天、审批与更新验证](../验证记录/DSH-Update-Readiness-2026-11-11/README.md)。
 
 ## 先核实并更新实际运行时
 
@@ -26,7 +26,7 @@ python3 scripts/verify-dsh.py \
 ```sh
 mkdir -p "$PWD/workspace/artifacts"
 npm pack ./integrations/rivo-dsh-bridge --pack-destination "$PWD/workspace/artifacts"
-dsh plugin --profile desktop add "$PWD/workspace/artifacts/rivo-dsh-bridge-0.2.1.tgz"
+dsh plugin --profile desktop add "$PWD/workspace/artifacts/rivo-dsh-bridge-0.2.2.tgz"
 ```
 
 从旧版迁移时，先停用之前手动添加的 `index.mjs` 插件行，释放原桥 socket，再安装 bundle。确认「插件 → Rivo Relay」已启用。桥使用 DSH 当前 Host 的原生会话服务；桥接 socket 默认为 `$DSH_HOME/rivo/bridge.sock`，未设置 `DSH_HOME` 时使用 `~/.dsh/rivo/bridge.sock`。
@@ -85,11 +85,11 @@ cd client/android
 
 ### 普通与计划模式
 
-桥检测到 DSH 的 `planMode` 服务时才声明 `session.plan`。APP 选择普通或计划模式后，在发送下一条消息时，桥先检查该 requestId 是否已经被接收，再通过原生 `planMode.set(agent, active)` 应用选择并提交消息；重复提交不重复改变模式。切换不改变沙箱或审批权限，消息投递方式仍为原生 queue，与计划模式是两个独立概念。
+桥检测到 DSH 原生命令服务时声明 `session.plan`。APP 发送消息时，桥先检查该 requestId 是否已经被接收，再针对目标 Agent 执行原生 `/plan` 或 `/plan off`，然后通过队列提交通常消息。重复提交跳过已应用的模式选择。会话的预设决定是否提供计划命令。
 
-快照读取原生 active/pending 状态，冷会话读取 plan 投影；APP 在原生确认选择后跟随会话状态。DSH 不声明目标能力，因此菜单隐藏目标模式；暂时不可用但支持的模式仍保留禁用状态。计划完成后的 `plan-review` 在 APP 显示原生计划详情与选项，回答交回 DSH 决定是否退出计划模式。
+快照统一读取原生 `plan` 投影中的 active/pending 状态，APP 在原生确认选择后跟随会话状态。计划完成后的 `plan-review` 在 APP 显示原生计划详情与选项，回答交回 DSH 决定是否退出计划模式。
 
-接口依据：已安装 rc.2 的 `dsh-plan-mode/lib/types/index.js` 中 `get/set/selectedActive`，以及客户端计划界面。REA 静态证据 `ev_a67dc5ec07220f434ae09368894b1137a564614cf1e182334b1046c8d915a2ad`，ASAR SHA-256 `1535941c163698d68a0cf45dd06e1ce1a18a308108d9b84076074f35a6e9c39d`；分析限定上述计划模块及类型文件，不能替代真实运行验证。
+rc.2 历史验证使用了当时的 `dsh-plan-mode/lib/types/index.js` 中 `get/set/selectedActive`，以及客户端计划界面。REA 静态证据 `ev_a67dc5ec07220f434ae09368894b1137a564614cf1e182334b1046c8d915a2ad`，ASAR SHA-256 `1535941c163698d68a0cf45dd06e1ce1a18a308108d9b84076074f35a6e9c39d`；分析限定上述计划模块及类型文件，不能替代真实运行验证。
 
 此前计划切换验证：桥接 42 项、Python 51 项、Android 能力契约 7 项通过。
 

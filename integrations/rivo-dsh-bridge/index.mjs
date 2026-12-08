@@ -5,6 +5,7 @@ import { dirname, join, isAbsolute, basename } from 'node:path';
 import { homedir } from 'node:os';
 import { randomUUID, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import manifest from './package.json' with { type: 'json' };
 
 export const name = 'rivo-dsh-bridge';
 export const inject = ['sessionController', 'typertGateway', 'connection', 'workspaceRegistry', 'agents', 'fileUploads', 'fs'];
@@ -16,6 +17,7 @@ const IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif
 const MAX_EVENTS = 512;
 const MAX_EVENT_BYTES = 4 * 1024 * 1024;
 const MAX_QUEUE_EDIT = 16384;
+const PLAN_COMMAND = '@deepseek-ai/dsh-plan-mode';
 const LOCAL_REJECTIONS = new Set(['invalid_argument', 'unsupported', 'invalid_decision', 'stale_approval', 'body_too_large', 'turn_changed', 'dsh_queue_changed']);
 function failure(code, message) {
   return Object.assign(new Error(message), { code,
@@ -399,7 +401,7 @@ export class Bridge {
   }
   async native(method, request, signal = this.lifetime.signal) {
     return this.ctx.typertGateway.invoke({ namespace: 'session', method,
-      args: method === 'modelCatalog' ? {} : { [method === 'list' ? '_request' : 'request']: request },
+      args: { [method === 'list' ? '_request' : 'request']: request },
       peer: this.peer, signal });
   }
   async opening(request, signal) {
@@ -429,6 +431,27 @@ export class Bridge {
   supportsQueue() {
     return typeof this.ctx.sessionController?.updateQueue === 'function'
       && typeof this.ctx.agents?.get === 'function' && typeof this.ctx.agents?.turnBoundaryOf === 'function';
+  }
+  async selectPlanMode(sessionId, mode, signal) {
+    if (mode !== 'default' && mode !== 'plan') throw failure('invalid_argument', 'Invalid collaboration mode');
+    const commands = this.ctx.get?.('commands');
+    if (typeof commands?.execute !== 'function') throw failure('unsupported', 'Native plan mode unavailable');
+    const { agent, error } = await this.ctx.sessionController.resolveAgent(sessionId);
+    if (error) throw failure(error.code, error.message);
+    const plan = (await this.native('projections', { sessionId }, signal))?.values?.plan;
+    signal.throwIfAborted();
+    // The web and desktop presets register the plan command in the receiving Agent's scope.
+    const active = mode === 'plan';
+    if (commands.find(agent, 'plan')?.definitionId !== PLAN_COMMAND) {
+      if (active) throw failure('unsupported', 'Native plan mode unavailable for this session');
+      return;
+    }
+    const selected = plan?.pending === true ? !plan.active : plan?.active;
+    if (selected === active) return;
+    const execution = await commands.execute(agent, active ? '/plan' : '/plan off', [], signal);
+    if (execution?.result?.kind !== 'success') {
+      throw failure('unsupported', execution?.result?.text ?? 'Native plan mode selection failed');
+    }
   }
   async changeQueue(sessionId, params, signal) {
     if (!this.supportsQueue()) throw failure('unsupported', 'DSH native queue is unavailable');
@@ -646,10 +669,10 @@ export class Bridge {
   async rpc(method, params = {}, signal = this.lifetime.signal) {
     if (this.closed) throw failure('disconnected', 'Bridge is closed');
     if (!record(params)) throw failure('invalid_argument', 'params must be an object');
-    if (method === 'status') return { connected: true, generation: this.generation, protocol: 1, supportedRuntimeVersion: '0.2.2-rc.5',
+    if (method === 'status') return { connected: true, generation: this.generation, protocol: 1, supportedRuntimeVersion: manifest.engines.dsh,
       capabilities: ['media.read', 'session.models', 'session.settings', 'attachments.images',
         ...(this.supportsQueue() ? ['session.queue.native'] : []),
-        ...(typeof this.ctx.get?.('planMode')?.set === 'function' ? ['session.plan'] : []),
+        ...(typeof this.ctx.get?.('commands')?.execute === 'function' ? ['session.plan'] : []),
         ...(typeof this.ctx.fileUploads?.uploadStream === 'function' ? ['files.upload'] : [])],
       limits: { maxAttachmentBytes: MAX_FILE, maxPromptImageBytes: MAX_IMAGES, maxImages: 20, maxMediaBytes: MAX_FILE } };
     if (method === 'updateStatus') return this.updateStatus(signal);
@@ -675,7 +698,9 @@ export class Bridge {
         items: catalog.items.map(item => ({ ...item, projectId: membership.get(item.sessionId) ?? null,
           pendingInput: [...(waiting.get(item.sessionId) ?? [])] })) };
     }
-    if (method === 'models') return this.native('modelCatalog', {}, signal);
+    if (method === 'models') {
+      return this.ctx.typertGateway.invoke({ namespace: 'models', method: 'catalog', args: {}, peer: this.peer, signal });
+    }
     if (method === 'permissionCatalog') {
       const service = this.ctx.get('permissionPresets');
       if (!service) throw failure('unsupported', 'DSH permission presets unavailable');
@@ -739,13 +764,7 @@ export class Bridge {
             if (receipt.accepted) return { accepted: true, requestId };
             if (params.selection !== undefined) await this.selectModel(sessionId, params.selection, signal);
             if (params.collaborationMode !== undefined) {
-              if (!['default', 'plan'].includes(params.collaborationMode)) throw failure('invalid_argument', 'Invalid collaboration mode');
-              const plan = this.ctx.get?.('planMode');
-              if (typeof plan?.set !== 'function') throw failure('unsupported', 'Native plan mode unavailable');
-              const resolved = await this.ctx.sessionController.resolveAgent(sessionId);
-              if (resolved.error) throw failure(resolved.error.code, resolved.error.message);
-              signal.throwIfAborted();
-              plan.set(resolved.agent, params.collaborationMode === 'plan');
+              await this.selectPlanMode(sessionId, params.collaborationMode, signal);
             }
           }
           signal.throwIfAborted();
@@ -802,10 +821,8 @@ export class Bridge {
         .map(item => queueTask(this.generation, sessionId, item)) : [];
       const selected = live?.model?.current() ?? page.projections?.values?.modelSelection?.next ?? null;
       const projectedPlan = page.projections?.values?.plan;
-      // The wire projection's pending is a change flag; the live service returns
-      // the desired boolean. Normalize before presenting the shared settings.
-      const plan = live && this.ctx.get?.('planMode')?.get ? this.ctx.get('planMode').get(live)
-        : typeof projectedPlan?.active === 'boolean' ? { active: projectedPlan.active,
+      // The wire projection's pending is a change flag, not the desired mode.
+      const plan = typeof projectedPlan?.active === 'boolean' ? { active: projectedPlan.active,
           ...(projectedPlan.pending === true ? { pending: !projectedPlan.active } : {}) } : null;
       return { generation: this.generation, cursor: readCursor, page, state, selected, plan, queue: pendingQueue,
         media: mediaMetadata(page.records),
