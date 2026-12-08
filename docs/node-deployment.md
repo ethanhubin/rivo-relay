@@ -62,7 +62,9 @@ Start-ScheduledTask -TaskName 'Rivo Relay Gateway'
 Get-Content workspace\windows-gateway\node.log -Tail 10
 ```
 
-看到 `gateway_connected` 后生成正式二维码：
+### Windows 发码
+
+看到 `gateway_connected` 后生成正式二维码。
 
 ```powershell
 .\.venv\Scripts\python.exe -m rivo_relay.gateway node --workspace workspace\windows-node --attach --pair-only
@@ -94,7 +96,9 @@ macOS LaunchAgent 使用以下配置字段（路径均替换为绝对路径，�
 
 Linux 可使用用户 systemd 服务，`ExecStart` 使用上述绝对路径参数，设置 `WorkingDirectory`、`Restart=on-failure`、`RestartSec=5`，安装到 `~/.config/systemd/user/rivo-relay.service` 后执行 `systemctl --user daemon-reload`、`systemctl --user enable --now rivo-relay`。需要注销后保持运行时，由管理员配置该用户的 linger。不要以 root 运行用户的 Codex。
 
-后台就绪后生成二维码：
+### macOS 与 Linux 发码
+
+后台就绪后生成二维码。
 
 ```sh
 .venv/bin/python -m rivo_relay.gateway node --workspace workspace/local-node --attach --pair-only

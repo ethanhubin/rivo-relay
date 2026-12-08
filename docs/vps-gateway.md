@@ -38,7 +38,7 @@ cd Rivo-Relay
 扫描一次即可保存同一节点的直连与 VPS 中转地址。App 在自动模式下选择可用路径。
 
 1. 用浏览器打开系统信任的 VPS HTTPS APK 直链并安装。日常部署使用统一更新中心的已发布 APK；公开入口见[受信任的 HTTPS 配置](#公开受信任的-ip-https-入口)。
-2. 节点与 VPS 连接就绪后，使用原节点的 workspace、端口和运行时配置生成配对码。已运行节点可按[部署指南](node-deployment.md#手机验收与维护)发码。交付前检查 `artifacts/pairing.json` 的 v2 链接中 `direct`、`relay` 和 `pin` 均有值，再交付同目录下的 `pairing.png`。码有效期为 5 分钟，只能兑换一次。
+2. 节点与 VPS 连接就绪后，使用原节点的 workspace、端口和运行时配置生成配对码。已运行节点使用 [Windows 发码命令](node-deployment.md#windows-发码)或 [macOS 与 Linux 发码命令](node-deployment.md#macos-与-linux-发码)。交付前检查 `artifacts/pairing.json` 的 v2 链接中 `direct`、`relay` 和 `pin` 均有值，再交付同目录下的 `pairing.png`。码有效期为 5 分钟，只能兑换一次。
 3. 在 Rivo 首次登录页或连接设置中扫描二维码。配对后打开项目并检查连接。
 
 ## VPS 部署
