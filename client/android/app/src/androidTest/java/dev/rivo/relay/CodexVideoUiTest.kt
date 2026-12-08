@@ -10,8 +10,19 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.test.platform.app.InstrumentationRegistry
+import dev.rivo.relay.codex.SessionState
+import dev.rivo.relay.data.LocalRuntimeCapabilities
+import dev.rivo.relay.data.RelayApi
+import dev.rivo.relay.data.RuntimeCapabilities
+import dev.rivo.relay.data.sessionSnapshot
 import dev.rivo.relay.ui.chat.*
 import dev.rivo.relay.ui.theme.RivoTheme
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import okio.Buffer
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -19,6 +30,42 @@ import java.io.File
 
 class CodexVideoUiTest {
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
+
+    @Test fun chatVideoLinkPlaysOnNodeWithMediaOnlyAccess() {
+        val source = "https://media.example/demo.mp4?version=1"
+        val bytes = InstrumentationRegistry.getInstrumentation().context.assets.open("media-fixture.mp4").use { it.readBytes() }
+        val capabilities = RuntimeCapabilities.from(JSONObject(
+            """{"schemaVersion":1,"operations":{"media.read":{"supported":true,"available":true}}}"""
+        ))
+        val snapshot = sessionSnapshot(JSONObject(
+            """{"thread":{"id":"media-only","turns":[{"id":"turn","items":[{"id":"reply","type":"agentMessage","text":"[打开视频]($source)"}]}]}}"""
+        ))
+        MockWebServer().use { server ->
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val url = request.requestUrl
+                    if (url?.encodedPath != "/v1/media/content" || url.queryParameter("source") != source) {
+                        return MockResponse().setResponseCode(404)
+                    }
+                    return MockResponse().setHeader("Content-Type", "video/mp4").setBody(Buffer().write(bytes))
+                }
+            }
+            server.start()
+            val api = RelayApi(server.url("/").toString(), "media-only-test")
+            compose.setContent { RivoTheme { CompositionLocalProvider(LocalRuntimeCapabilities provides capabilities) {
+                ChatScreen(SessionState(id = snapshot.id, snapshot = snapshot), false, false, emptyList(), {},
+                    onSend = { _, _, _, _ -> }, onStop = {}, onRespond = { _, _ -> }, onRefresh = {}, onLoadModels = {},
+                    onEarlier = {}, readFile = { error("Expected the media endpoint") }, mediaApi = api)
+            } } }
+            compose.onNodeWithText("打开视频").performTouchInput { click() }
+            compose.waitUntil(10_000) {
+                compose.onAllNodesWithTag("fullscreen_video_player").fetchSemanticsNodes().isNotEmpty() &&
+                    compose.onAllNodesWithTag("fullscreen_video_preview").fetchSemanticsNodes().isEmpty()
+            }
+            compose.onNodeWithTag("fullscreen_video_error_title").assertDoesNotExist()
+        }
+    }
+
     @Test fun stoppedLifecycleDoesNotAutoplayAndStopsRequestedPlayback() {
         val target = File(compose.activity.cacheDir, "video-lifecycle-fixture.mp4")
         InstrumentationRegistry.getInstrumentation().context.assets.open("media-fixture.mp4").use { input -> target.outputStream().use { input.copyTo(it) } }

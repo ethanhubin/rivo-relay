@@ -234,7 +234,14 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
     LaunchedEffect(settingsUnavailable) {
         if (settingsUnavailable) settingsOpen = false
     }
-    fun openFile(path: String) { if (capabilities.allows("files.read") || capabilities.allows("media.read") && isMediaImageSource(path)) { fileAction = null; filePath = path } }
+    fun canOpenFile(path: String): Boolean = capabilities.allows("files.read") ||
+        (capabilities.allows("media.read") && mediaLinkPreviewKind(path) != null)
+    fun openFile(path: String) {
+        if (canOpenFile(path)) {
+            fileAction = null
+            filePath = path
+        }
+    }
     var pendingImageUris by androidx.compose.runtime.saveable.rememberSaveable(state.id) { mutableStateOf(arrayListOf<String>()) }
     fun addImages(uris: List<android.net.Uri>) {
         val targetId = state.id
@@ -958,7 +965,12 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
                 snapshot?.queue?.any { it.id == task.id && it.nativeRevision == task.nativeRevision } == true,
             modifier = Modifier.testTag("queue_remove")) { Text(if (task.recoveryRequired) "确认忽略" else "确认撤回") } },
         dismissButton = { TextButton(onClick = { removingQueue = null }) { Text("取消") } }) }
-    filePath?.takeIf { capabilities.allows("files.read") || capabilities.allows("media.read") && isMediaImageSource(it) }?.let { FilePreviewDialog(it, readFile, downloadFile, initialAction = fileAction, forceKind = FileOpenKind.IMAGE.takeIf { _ -> isMediaImageSource(it) }) { filePath = null; fileAction = null } }
+    filePath?.takeIf(::canOpenFile)?.let { path ->
+        FilePreviewDialog(path, readFile, downloadFile, initialAction = fileAction, forceKind = mediaLinkPreviewKind(path)) {
+            filePath = null
+            fileAction = null
+        }
+    }
     if (workspaceFileDialog && capabilities.allows("files.browse") && !inputLocked) WorkspaceFilePicker(cwd, readDirectory,
         onDismiss = { workspaceFileDialog = false }, onSelect = { file ->
             if (files.size < 16 && files.none { it.string("path") == file.string("path") }) files = files + file
