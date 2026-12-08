@@ -6,8 +6,8 @@ Windows、macOS 和 Linux 使用同一份 Python 服务端、VPS 连接器和 v2
 
 ## 准备
 
-- 使用包含本指南的 0.2.56 或更新源码。Android 安装当前发布版。
-- 安装 Python 3.11+。Windows 已验证 Python 3.12.10、官方 Codex CLI 0.167.0。
+- 使用当前主线源码和已发布的 Android App。
+- 安装 Python 3.11 或更高版本。
 - 在实际运行节点的用户下安装、登录官方 Codex，并确认 `codex --version`、`codex login status` 正常。Windows 后台执行使用实际 `codex.exe`，不要传 npm 的 `codex.cmd`。
 - 由 VPS 管理员为每台电脑签发独立凭据，安全交给该电脑用户。不要把凭据放进 Git、截图或发布说明。
 
@@ -103,14 +103,12 @@ Linux 可使用用户 systemd 服务，`ExecStart` 使用上述绝对路径参�
 ## 手机验收与维护
 
 1. 扫描当前机器生成的 v2 二维码，5 分钟内有效、只能使用一次。双通道共用一个码和节点身份；没有 Tailscale 时自动走 VPS。普通节点不要加 `--update-source`，避免覆盖主节点的 App 更新源。
-2. 查看项目，发起小型实际任务，检查结果和文件读取。Windows 完全访问编码已实机通过；同一主机 Session 0 的受限 workspace-write 沙箱仍存在已记录的启动失败。按实际需求显式选择会话权限，不自动放宽其他会话或全局配置。
-3. Windows 检查 `Get-Process pythonw | Select-Object Id,SessionId,MainWindowHandle`：本部署预期 Session 0、窗口句柄 0。计划任务启动和故障恢复已验证，整机重启后自启动需在新机器单独验收。
+2. 查看项目，发起小型实际任务，检查结果和文件读取。Windows Session 0 的受限 `workspace-write` 沙箱可能无法启动原生任务，部署时按所需权限模式单独验收。按实际需求显式选择会话权限，不自动放宽其他会话或全局配置。
+3. Windows 检查 `Get-Process pythonw | Select-Object Id,SessionId,MainWindowHandle`：本部署预期 Session 0、窗口句柄 0。检查计划任务启动、故障恢复及整机重启后的自启动。
 4. `connection closed` 先检查二维码是否含 VPS 路由、连接器是否记录 `gateway_connected`。`node_offline` 检查电脑服务和连接器；配对码过期则重新生成。浏览器直接访问自签名 VPS 不等价于 App 的指纹校验测试，不要关闭 TLS 校验。
 5. 备份同一机器的 workspace（包含数据库及私有配置）。升级保留 workspace 和接入凭据，停止本机对应服务、更新源码及虚拟环境依赖，再启动并复验；不要删除原生 Codex 数据或顺手重启其他节点。
 
 未迁移的旧节点仍需单独复制源码升级；迁移到[统一更新代理](central-updates.md)后，日常发布会由 VPS 分发节点程序和 APK。当前发布约定不推送 GitHub；首次迁移将本版源码安全复制到目标机器，再按统一更新指南安装。源码中不应包含 workspace、凭据或配对图。
-
-验证依据：[历史验证归档说明](validation.md)、[VPS 通道说明](vps-gateway.md)。2026-11-08 用户已确认 Windows 双通道二维码手机配对成功；不把此结果扩大为其他机器或全部功能已验收。
 
 ### macOS 无 GUI 开机服务
 

@@ -1,8 +1,6 @@
 # VPS 统一更新
 
-统一发布入口使用现有 VPS `https://134.175.156.219:80`，节点程序包、APK 和版本清单实际保存到 VPS，不再依赖主节点在线。普通发布仍不推送 Git，不创建 tag 或 GitHub Release。
-
-新增管理节点使用[一次性初始化命令](node-updates.md#将普通节点设为管理节点)，该节点本机完成构建、验签和 VPS 发布，无须另设“主节点”。每次新发布锁定最新 `origin/main` 的独立工作区；恢复复用原提交。原发布机器的流程继续保留，以下涉及本机服务切换和主节点 HTTP 前置验收的描述仅适用于原流程。管理节点保留相同 ASR、签名和 VPS 下载验收，旧 HTTP 地址改为发布后的兼容镜像，暂时离线不阻止 VPS 发布。
+VPS 统一更新中心 `https://134.175.156.219:80` 保存节点包、APK 和更新清单。[发布 CLI 指南](node-updates.md)提供管理节点初始化、日常命令和旧节点兼容流程。
 
 ## 行为
 
@@ -47,18 +45,17 @@ macOS 系统服务的参数、旧 socket 清理及已有 bootstrap 迁移步骤�
 
 ## 日常发布
 
-纯服务端改动使用 `scripts/release.py prepare --node-only --server-test <模块>`。此模式只递增节点发布版本和版本码，保持 Android `versionName/versionCode` 与已发布 APK 不变；发布前仍从 VPS 下载并验证旧 APK 的大小、SHA-256、包身份和签名。`run <版本> --commit` 随后提交发布说明、按需同步 ASR、部署节点包并原子更新 VPS 清单，不运行 Gradle，也不改写本地 App 更新清单或重新上传 APK。VPS 必须先部署支持复用已有 APK 的新版网关代码；网关核对存储中的 APK 完整性后才接受新节点包。客户端更新接口继续返回原客户端版本及说明；节点更新代理读取清单顶层的新节点版本。涉及客户端代码的发布不要使用 `--node-only`，仍走正常构建和签名流程。
+按[发布 CLI 指南](node-updates.md#准备执行与恢复)选择发布模式。VPS 验收按下表执行。
 
-统一清单从此在 `app` 项内单独记录客户端 `version`、`versionCode` 和 `notes`；旧清单缺少这些字段时按顶层版本读取。相同客户端版本码不得替换不同 APK，节点版本也不得降级或同版本替换内容。
+| 时机 | 检查 |
+| --- | --- |
+| 准备与执行前 | `/v1/app-updates/latest` 必须与 `/v1/releases/latest` 中的客户端信息一致，包含有效的 APK 兼容声明。声明缺失、接口不可用或返回不一致时暂停发布并排查。网关版本落后时先升级并重启，再重新检查。 |
+| 纯节点发布 | 查询运行中网关的 `/v1/releases/capabilities`，确认支持独立客户端版本。核验已发布 APK 的包名、版本、大小、SHA-256 与签名后复用。 |
+| 发布后 | 通过 VPS HTTPS 校验节点包与 APK 的大小和 SHA-256，并再次检查手机实际读取的 `/v1/app-updates/latest`。 |
 
-发布准备和执行前必须核对 VPS 实际 `/v1/app-updates/latest` 响应与统一清单一致，尤其是 APK 的兼容声明；缺失或不一致时在递增版本、构建和切换服务前停止。VPS 发布后的验收也检查客户端实际读取的接口，不能只验 `/v1/releases/latest` 和文件下载。网关服务代码若落后于发布清单，先部署并重启网关，再重新检查；不得通过重新发布相同版本的 APK 绕过。
-纯节点发布还须从运行中网关取得 `/v1/releases/capabilities` 的独立客户端版本能力响应；没有该响应就停止，不能仅凭磁盘上的新版发布模块推断服务已升级。
+清单顶层保存节点版本，`app` 单独保存客户端 `version`、`versionCode` 和 `notes`。读取旧清单时，缺失的客户端字段回退到顶层。发布器先上传文件，再原子替换清单。同版本码只允许相同内容，App 和节点版本都禁止降级。
 
-沿用 `scripts/release.py prepare/run/resume` 的版本递增、相关测试、APK 签名和主节点发布流程；纯服务端发布使用上面的 `--node-only`，保持客户端版本与 APK 不变。发布主节点/VPS 更新清单之前，对照该管理节点上次验收通过的 E2 ASR 代码和依赖锁摘要。内容一致时跳过 E2；代码或依赖变化、更换 ASR 主机，或缺少可追溯到上一次发布的有效验收记录时，须完成同步与验收。随后完成 VPS 发布及 HTTP 验收，全部成功才记录 complete。VPS 清单采用单次原子替换，同一清单同时指定 App 与节点程序包；相同版本码不得替换不同内容，不得降级。
-
-底层 `scripts/publish-gateway-update.py --commit <发布提交>` 仅导出已锁定提交的 server 代码，并复用已通过签名验证的本地主节点 APK；不能把它当成跳过构建/签名检查的通用发布入口。上传只通过管理员 SSH，节点接入密钥没有发布权限。上传后经固定证书验证的 HTTPS 完整下载 APK 和节点包核验大小与 SHA-256。中断可复用同一提交/产物重跑，仍不创建 GitHub 发布。
-
-首次使用前必须先完成 VPS 服务代码迁移；旧网关没有统一发布模块。部署时让 `/opt/rivo-relay/current` 指向已验证的服务端快照，发布器通过该路径调用同一版发布模块；systemd 也使用该快照，避免服务与 SSH 发布命令读取不同源码。源码变化需要创建新版本，不可覆盖同 versionCode 的 APK/节点包。
+`scripts/publish-gateway-update.py --commit <发布提交>` 从锁定的提交导出服务端快照，并使用发布 CLI 验签后的 APK。上传使用管理员 SSH。VPS 的 systemd 服务和 SSH 发布命令都应使用 `/opt/rivo-relay/current` 指向的同一服务端快照。中断后沿用同一提交和产物恢复，ASR 验收见[同步共享 ASR](#发布时同步共享-asr)。
 
 ## 空间与清理
 
@@ -66,7 +63,7 @@ macOS 系统服务的参数、旧 socket 清理及已有 bootstrap 迁移步骤�
 - 上传前计算暂存及落盘空间，至少预留 1 GiB；最终发布再次检查剩余空间和目录限额。只回收不再引用的哈希文件与超过 24 小时的本发布器暂存目录，当前版本始终受保护。
 - 节点保留当前、上一版回滚环境及待切换环境；其他版本目录按需清理。安装前预留包解压空间和至少 1 GiB；pip 不保留下载缓存。
 - 代理日志 2 MiB × 3；节点运行日志约 5 MiB，另保留一次重启轮换日志。bootstrap、当前/上一版依赖和 SQLite 回滚备份不按文件大小盲删。
-- 不清理其他服务的日志、目录、证书、登录或设备数据。历史磁盘检查记录的追溯方式见[历史验证归档说明](validation.md)；新的实时检查记录写入本项目验证记录。
+- 不清理其他服务的日志、目录、证书、登录或设备数据。实时磁盘检查结果放在本地 `workspace/artifacts/`。
 
 ## 下载传输与诊断
 
@@ -84,12 +81,11 @@ runuser -u rivo-gateway -- python3 -c 'import socket; s=socket.socket(); s.setso
 
 `journalctl -u rivo-gateway.service` 中的 `update_download_started` / `update_download_finished` 用 `download_id` 关联；响应也返回 `X-Rivo-Download-Id`。记录请求是否续传、实际算法、状态、发送耗时、响应体字节数、Linux TCP RTT/发送窗口和本次重传段数，不记录令牌、URL、文件路径、异常正文或客户端地址。连接取消/异常记录 `interrupted`，不冒充完成。`sent` 仅表示服务端完成交给传输层，不代表手机已收到全部字节或通过 SHA-256 校验；中断字节数未知时记为 `null`。
 
-本次排查及验证范围见 [历史验证归档说明](validation.md)。
+公网代理日志和 TCP 采样见[公网下载诊断](operations/download-observability.md)。
 
 ## 设备维护入口
 
-先读 `/Users/ethan/Documents/系统管理/家庭局域网设备清单.md`，再读对应设备详情。VPS SSH 使用 `root@134.175.156.219` 和 `/Users/ethan/Documents/QiGuangBot.pem`，加 `-o IdentitiesOnly=yes`。不要输出私钥或接入凭据，不要重复向用户询问清单中已有信息。
-
+远程维护前按 [AGENTS.md 的设备管理入口](../AGENTS.md#设备管理入口)查阅设备资料和 SSH 配置。
 
 ## 更新诊断与故障恢复（代理修订 2）
 
@@ -177,7 +173,9 @@ python scripts/recover-submission.py --workspace /节点/workspace --submission 
 
 ### 发布时同步共享 ASR
 
-发布 CLI 固定通过 SSH 别名 `e2-mac-mini` 同步 `/Users/e2/Services/rivo-asr`，使用目标独立虚拟环境和 `local.rivo-asr` LaunchAgent。发布电脑须事先配置非交互 SSH 登录；E2 不可达时停止发布，不跳过语音规则更新。
+发布 CLI 使用管理节点配置的 ASR 主机，远程模式默认用 SSH 别名 `e2-mac-mini`，该模式需要非交互 SSH。同步目标是 `/Users/e2/Services/rivo-asr`，沿用该目录的虚拟环境和 `local.rivo-asr` LaunchAgent。
+
+主机、源码和依赖锁摘要与有效验收记录一致时，CLI 复用已有结果。否则先同步并验收，再发布更新清单。
 
 - 从本次构建对应的 Git commit 提取 `scripts/asr/mac_asr.py` 和 `server.py`，不读取工作区副本；权重、token、gateway.json 和连接器不变。
 - 校验目标 `requirements.lock` 与发布提交一致；依赖变化需先单独升级环境和锁文件，本流程不自动安装依赖。

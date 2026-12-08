@@ -1,6 +1,6 @@
 # Rivo Relay HTTP API
 
-更新：2026-10-29；对应 0.2.0 的 `server/rivo_relay/api.py`。运行、配对 CLI 与构建方式见[README](../README.md)，功能和边界见[功能补齐记录](feature-parity.md)。这是一层通向选定原生 Codex 节点的 API，不建立独立执行权限体系。
+Relay 通过 HTTP 连接选定节点上的原生运行时，沿用该运行时的执行权限。运行、配对与构建方式见[项目首页](../README.md)，产品行为见[功能说明](feature-parity.md)。
 
 兼容性演进规则见 [App 与节点兼容协议](api-compatibility.md)（基础契约、可选能力与 App 更新判断）。
 
@@ -167,7 +167,7 @@ SSE `session/invalidated` 的 `params` 含 `sessionId/runtimeGeneration/scope`�
 
 `diff` 对比 HEAD，包含已跟踪改动及最多 100 个未跟踪文件，patch 上限 2 MiB。`truncated=true` 表示不能据此视为完整差异。`revision` 是该响应 patch 的摘要，与工作树清理的内容指纹 revision 不可互换。
 
-2026-11-07 起，差异响应增加 `schemaVersion:1`、`structured:true`、文件身份与结构化行。文件字段为 `id/path/oldPath/newPath/status/binary/added/removed/truncated/malformed`。`lines` 每项含 `fileId/path/kind/text/oldLine/newLine`；kind 为 file、hunk、addition、deletion、context 或 notice。所有页面仅返回结构化差异，不返回原始 patch。
+结构化差异响应包含 `schemaVersion:1`、`structured:true`、文件身份与结构化行。文件字段为 `id/path/oldPath/newPath/status/binary/added/removed/truncated/malformed`。`lines` 每项含 `fileId/path/kind/text/oldLine/newLine`；kind 为 file、hunk、addition、deletion、context 或 notice。所有页面仅返回结构化差异，不返回原始 patch。
 
 差异分页传 `revision`、可选 `fileId`、`offset` 和 `limit`（默认 400，最大 1000）。返回 `offset/nextOffset/totalLines`；`nextOffset:null` 表示结束。所有页面均不传 patch。revision、文件身份或分页位置失效返回 409，客户端重新读取快照并按路径恢复选择；不能拼接不同 revision 的内容。
 
@@ -240,7 +240,7 @@ branch / sha 最长 500 字符，自定义说明最长 20,000 字符；服务端
 
 临时下载链接限定一条节点文件路径，有效期 1 小时，服务重启失效；最多保留 128 条未过期票据。它允许系统下载器无需携带连接令牌访问该文件，持有链接即可读取，请勿记录或公开。路径固定但文件内容并非快照，连接令牌撤销不会单独撤销已经生成的票据。
 
-这些接口使用原生节点级文件访问能力，不受某个 turn 的 sandbox 参数约束，也不附加 Rivo 项目白名单。Linux/macOS 依赖节点已有 shell、Git 等工具；跨平台实际验证范围见验证记录，不能仅由路径校验支持 Windows 推断全部命令已验收。
+这些接口使用原生节点级文件访问能力，不受某个 turn 的 sandbox 参数约束，也不附加 Rivo 项目白名单。Linux/macOS 依赖节点已有 shell、Git 等工具；跨平台验收见[验证指南](validation.md)。
 
 ## 待办
 
@@ -374,7 +374,7 @@ for release as well as takeover. Changed/expired previews must be fetched again.
 
 `auto`/`app_server` 下，App 会话使用独立 writer。其 release 预览返回 `releaseScope=session-writer`，影响范围仅目标会话；执行会暂停该会话队列、中断任务、关闭 writer 并核验 OS 锁。断线必须明确恢复，旧审批不会路由到新 writer。空闲会话的 GET 不取得写锁，`writerOwner=none` 且 `control.canOperate=true` 表示允许首次执行，`control.action=null` 表示尚无 Relay writer 可释放。外部 writer 与旧共享 daemon 仍使用上文影响范围确认。
 
-## Desktop 与原生历史能力（2026-11-07）
+## Desktop 与原生历史能力
 
 运行模式：`--codex-runtime auto|desktop|app_server`，桥接目录参数 `--desktop-bridge-dir`。`/v1/node.runtime` 提供所选 writer、桥接可用/就绪、验证状态；会话快照 `nativeRuntime` 绑定该 thread 的实际 writer。原生历史修复通过实际节点执行，`nativeSync.state` 为 ready/converging/unavailable；收敛期间暂停分页，修复成功发送 `relay/historyInvalidated` 并改变 nativeRevision。旧游标不得继续使用。所有原生写入仍受稳定 submission ID 与 writer 边界约束。
 

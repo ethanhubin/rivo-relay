@@ -1,14 +1,8 @@
-# Tailscale 节点更新与发布
+# 节点更新与发布
 
-统一更新的新流程见[ VPS 统一更新](central-updates.md)：迁移后的手机使用所配对节点的 VPS 统一更新源，节点由代理自动升级；发布 CLI 在本地主节点发布后同步 VPS 并验收。以下主节点更新机制作为兼容入口，地址为 `http://100.124.150.1:18767`。0.2.43 起，扫描主发布节点带更新源声明的 v2 二维码后，可同时保存 VPS 更新路径；切换会话节点不改变更新源。未配置 VPS 时仍使用默认发布节点，无网络时明确报错，不自动访问 GitHub。
+日常发布从已初始化的管理节点上传到 [VPS 统一更新中心](central-updates.md)。手机从设置页检查更新；各节点由更新代理在空闲时自行升级。发布授权及验证约定见 [AGENTS.md](../AGENTS.md)。
 
-- `GET /v1/app-updates/latest`：公共版本清单，包含 version、versionCode、notes、size、sha256、apkPath；禁止缓存。
-- `GET /v1/app-updates/apks/<sha256>.apk`：仅公开发布目录中的安装包，支持单 Range 下载。无配对令牌，不经过 Codex 文件读取，不提供任意文件路径。
-- App 验证路径、长度及 SHA-256 后，通过 FileProvider 打开系统安装界面。没有安装权限时先引导授权，再由用户重新点击安装。
-
-普通“发布新版”只发布节点，不推送 Git、创建 tag 或 GitHub Release。用户明确要求提交/推送时单独执行；仅明确要求发布 Release 时同步 GitHub。
-
-## 统一 CLI
+## 管理节点 CLI
 
 ### 将普通节点设为管理节点
 
@@ -22,62 +16,40 @@ python -m rivo_relay setup-manager --source-node macmini --workspace /原节点/
 
 默认源码下载到 `~/.local/share/rivo-release-manager/repository`；已有仓库可加 `--repository /源码目录`。VPS SSH 可用 `--gateway-host <SSH别名>`，必要时加 `--gateway-identity /已有私钥`。管理权限来自已有管理员 SSH 凭据，普通节点接入凭证不提供发布权限。ASR 在本机时自动识别，否则使用 `e2-mac-mini`，可通过 `--asr-host` 指定。
 
-初始化成功后使用输出的 `rivo-release` 路径，子命令仍是下文的 `prepare/run/status/resume`。只有初始化时检查整套环境；日常发布保留原有相关测试、最终 APK 签名和下载完整性校验，不增加全量测试或 lint。需要排查时可主动运行 `rivo-release doctor --online`。
+初始化后使用输出的 `rivo-release`，也可运行 `python3 scripts/release.py`。排查环境时可运行 `rivo-release doctor --online`。配置位于仓库的 `workspace/release-config.json`，工具与签名保存在 `~/.local/share/rivo-release-manager/`。
 
-管理节点的每次 `prepare` 都先获取最新 `origin/main`，创建独立 `codex/release-*` 工作区并锁定基准提交 SHA，然后在该工作区递增版本、生成发布说明。本地功能分支及未提交修改不参与构建。编辑 `prepare` 输出工作区内的发布说明后，用同一入口执行 `run <版本> --commit`；恢复只复用原工作区和提交，不重新获取 main。流程不自动推送发布提交或创建 tag/Release。
+### 准备、执行与恢复
 
-管理节点直接向 VPS 发布。聊天节点通过已有更新代理在空闲时自行升级；发布完成不代表全部节点已安装新版，也不会重启聊天运行时。原 Tailscale 下载地址作为兼容镜像同步，离线时记录 `steps.compatibility.pending=true`，VPS 发布仍可完成；恢复连接后用原版本 `resume` 重试。没有安装更新代理的旧节点仍需按迁移说明处理。
+发布前先核对[运行中的网关与更新清单](central-updates.md#日常发布)。`prepare` 获取最新 `origin/main`，锁定提交并创建独立发布工作区。在输出的工作区内编辑生成的 `docs/releases/<版本>.md`，填写版本摘要与实际设备验证范围，删除模板中的 TODO，再执行 `run`。
 
-配置由初始化命令写入源码仓库的 `workspace/release-config.json`，工具、签名和安装验证在 `~/.local/share/rivo-release-manager/`。这些本机数据不提交 Git。Git 中只维护初始化/发布代码、说明和测试。初始化不发布新版、不修改节点服务。
+| 变更范围 | 准备命令 | 发布内容 |
+| --- | --- | --- |
+| 涉及 Android 客户端 | `rivo-release prepare --android-test dev.rivo.relay.SessionControllerTest` | 构建并验签新 APK，发布 APK 与节点包。按改动指定 Android 和服务端测试。 |
+| 纯服务端 | `rivo-release prepare --node-only --server-test test_api` | 只递增节点版本。验证并复用已发布的客户端版本与 APK。 |
 
-常规发布使用初始化输出的 `rivo-release`，也可使用 `python3 scripts/release.py`。底层继续复用原发布脚本；未初始化的旧发布节点仍按原流程调用 `restart-service.py --submit`。不推送远端、不建 tag/GitHub Release，也不运行 lint。下列命令使用旧入口示例，管理节点可直接替换为 `rivo-release`，源码改动应先合并到 `main`。
-
-```sh
-# 默认递增 patch/versionCode；按实际改动指定相关测试，不自动跑全量。
-python3 scripts/release.py prepare \
-  --android-test dev.rivo.relay.SessionControllerTest \
-  --server-test test_api
-
-# prepare 输出新版本，并生成 docs/releases/<版本>.md。
-# 编辑说明，移除 TODO，明确真机/模拟器验证范围。
-# 暂存本次功能修改和新增源码；CLI 只自动暂存版本文件与发布说明。
-git add <本次改动的文件>
-python3 scripts/release.py run 0.2.28 --commit
-
-python3 scripts/release.py status 0.2.28
-python3 scripts/release.py resume 0.2.28
-```
-
-示例版本号须替换为 `prepare` 实际输出。`--version` 可指定更高版本，`--notes` 可使用仓库内已有说明，`--device-scope` 记录实际设备验证范围。已有明确的验证依据时，可通过 `--checks-note '检查记录及复用依据'` 留存说明；人工说明不会被 CLI 标记成自动执行通过。Android/服务端测试选项都可重复指定。源码已提交时省略 `--commit`；否则必须显式指定，且其他功能修改应已暂存。CLI 不会擅自提交未暂存或未跟踪的源码。
-
-`run` 和 `resume` 将整个流程交给独立后台进程，终端断开或聊天中断后继续运行。提交后台任务不代表发布成功；查看 `status` 的 `phase`、`running`、错误及日志位置，只有 `complete` 代表 HTTP 验收通过。日志和状态位于 `workspace/artifacts/release-<版本>/`，不提交 Git。
-
-流程依次执行：锁定源码 → 相关测试 → 最终 Debug APK → 包名/版本/与上版签名校验 → 按授权提交 → 从提交导出服务端快照 → 必要时备份数据库并切换 Relay → 原子发布 → 经主节点 HTTP 下载 APK 校验长度和 SHA-256。服务端内容没变时跳过重启；服务切换只针对 Relay，并核对原生 daemon 的 PID/启动时间和已有授权。
-
-同一源码、测试选择和工具链对应的成功检查可跨版本复用；版本号和文档变化不使检查失效，日志被修改或其他源码变化则不复用。保存过的 APK 会重新验签及校验哈希，恢复时不会重建已确认的安装包。构建前检查是否已有 Gradle wrapper 在运行，CLI 发布之间另有排他锁。
-
-恢复会重新确认源码、清单和产物，不能拿修改过的源码继续旧计划；需要新建版本计划。服务切换已完成时直接继续验收，不重复重启。若日志确认回滚完成，排查原因后可显式运行 `resume <版本> --retry-deploy`；若切换结果未知，CLI 继续等待并报出状态，不盲目卸载服务。`prepare` 只改版本/说明和计划，不会构建、提交或上线。
-
-未初始化管理节点的原发布机器继续使用既有本机服务部署流程，行为不变。旧版本若由手工流程发布，没有 `release-state.json`，继续查看其原有发布验收文件，不使用 `resume` 接管。
-
-## 发布
-
-递增 versionName/versionCode，构建并验证签名，运行相关测试。默认不运行 lint，版本号递增不触发 lint；仅在明确要求或排查具体静态检查/兼容性问题时按需执行。把 APK 复制到 `workspace/artifacts/release-<version>/rivo-relay-<version>-debug.apk`，准备说明后运行：
+示例中的测试类或模块按实际改动替换。测试参数可重复；复用既有检查时用 `--checks-note` 记录依据。可通过 `--version` 指定更高版本，`--notes` 指定仓库里的说明文件，`--device-scope` 记录设备验证范围。
 
 ```sh
-python3 scripts/publish-update.py \
-  --workspace workspace/local-node \
-  --apk workspace/artifacts/release-0.2.13/rivo-relay-0.2.13-debug.apk \
-  --version 0.2.13 --version-code 25 --notes docs/releases/0.2.13.md
+# 用 prepare 输出的实际版本替换 x.y.z。
+VERSION=x.y.z
+rivo-release run "$VERSION" --commit
+rivo-release status "$VERSION"
+
+# 遇到可恢复的失败时，修复原因后继续原计划。
+rivo-release resume "$VERSION" --commit
 ```
 
-脚本使用 Android SDK 的 aapt 验证包名和版本，先写入 `updates/apks/<sha256>.apk`，再原子替换 `updates/latest.json`。拒绝降级和同 versionCode 不同内容。旧 APK 保留，使已获取旧清单的下载可继续。后续只更新 APK/清单无需重启；首次安装服务端接口需要平滑重启 Relay，不重启 Codex。
+`--commit` 允许 CLI 提交发布说明和版本文件。恢复时沿用原工作区、提交和已验证产物；发布提交已完成时可以省略 `--commit`。后台任务可跨终端断开继续，`status` 的 `phase=complete` 表示 VPS HTTP 验收完成。状态与日志位于发布工作区下的 `workspace/artifacts/release-<版本>/`。
 
-仅在明确要求 GitHub Release 时追加 `--github-release`，并先按用户授权将对应提交推到远端。
+管理节点按需同步 ASR，发布并验收 VPS 更新清单和文件。旧 Tailscale HTTP 地址作为兼容镜像随发布同步。镜像离线时，`status` 会标出 `compatibilityPending`，连接恢复后可用同版本 `resume` 补同步。
 
-## 客户端更新入口
+## 旧发布节点兼容流程
 
-客户端仅通过节点／VPS 更新源检查版本，已移除无人调用的 GitHub Release 检查器。GitHub Release 的显式发布功能仍保留在发布脚本中。
+原发布机器可沿用本机服务切换与 Tailscale HTTP 更新地址 `http://100.124.150.1:18767`。旧客户端从节点读取 `GET /v1/app-updates/latest`，再从 `/v1/app-updates/apks/<sha256>.apk` 下载。文件支持 Range 下载，客户端核对长度和 SHA-256 后交给系统安装器。
+
+手工发布的旧版本应查看当时的验收文件。CLI 的 `resume` 需要已有的 `release-state.json`。
+
+旧流程手工打包时，将已验签的 APK 和发布说明传给 `scripts/publish-update.py`，参数见 `--help`。脚本验证包名与版本，先写入哈希命名的 APK，再原子更新本机清单。GitHub Release 只在明确授权时使用 `--github-release`，并按授权同步对应的 Git 提交。
 
 ## 主节点服务代码隔离
 
@@ -94,11 +66,7 @@ python3 scripts/publish-update.py \
 服务端切换完成后仍须验证 Tailscale HTTP 清单及 APK 大小、SHA-256，全部通过才标记发布成功。
 HTTP 响应日志记录 UTC 时间、方法和状态，不记录地址、查询参数、凭据或请求正文。
 
-2026-11-07 故障：0.2.23 部署在 19:51:34 卸载服务后 bootstrap 返回错误 5，
-旧脚本没有重试与回滚，导致服务保持卸载状态。同配置后续手动 bootstrap 成功；
-系统日志确认根因是异步卸载竞态：19:51:33.518 发起 bootout，33.529 即 bootstrap，
-launchd 在 33.530 拒绝并记录 `37: Operation already in progress`；旧服务到 34.352 才退出并移除。
-修复要求 bootout 后轮询确认服务已从 launchd 移除，才允许 bootstrap；回滚同样遵守此屏障。
+切换和回滚都先等待 launchd 完成卸载，再加载新配置。
 
 服务切换必须通过 `--submit` 交给独立 launchd job 执行（仅 setsid / start_new_session 无法脱离 Relay 的 launchd 生命周期），避免聊天或命令取消在卸载后杀死部署进程。提交成功不代表部署成功，必须读取 deployment.log 的 complete/rollback 结果并验证 HTTP。
 
@@ -118,6 +86,4 @@ CLI 传入 `--expected-plist launchagent-before.plist`，部署 worker 在重启
 
 辅助进程的启动或退出不再中止发布；所选主机变化、不可连接或身份无法核实时仍停止。部署记录保存 `deploymentBefore.nativeHost` 和验收中的 `nativeHost`。仅保存旧全进程列表的历史计划不能自动补造基准，需要核查后建立新计划。已完成服务切换的恢复仍先核对候选配置及主机身份，再继续发布，不重复重启服务。
 
-2026-11-08 的 0.2.39 发布曾因旧校验把辅助进程退出误报为原生主机变化而停止。实际所选主机 PID 21622 和启动时间未变；人工核验快照、授权和健康后完成发布。本修复将该核验范围固化到后续流程。
-
-恢复发布时，仍先核对本地源码与更新清单；若存在未完成部署，则先核对部署结果，再要求线上 HTTP 清单可访问。结果不明确或恢复失败时停止，不自动重复停服。`--retry-deploy` 先持久化日志归档意图，日志移走后中断可由下一次 resume 接续。已完成发布再次执行也会复核服务快照，服务版本发生变化时不重新发布 APK。
+恢复发布时，仍先核对本地源码与更新清单；若存在未完成部署，则先核对部署结果，再要求线上 HTTP 清单可访问。结果不明确或恢复失败时停止。确认旧服务已回滚并修复原因后，可用 `resume <版本> --retry-deploy` 重试切换。`--retry-deploy` 先持久化日志归档意图，日志移走后中断可由下一次 resume 接续。已完成发布再次执行也会复核服务快照，服务版本发生变化时不重新发布 APK。
