@@ -32,6 +32,17 @@ test('prompt preserves durable request identity without inventing a turn/message
   assert.equal(calls[0].namespace, 'session');
 });
 
+test('model catalog is read from the Host models namespace', async t => {
+  const { bridge, ctx } = fixture(); t.after(() => bridge.close());
+  const catalog = { groups: [{ id: 'provider', models: [{ id: 'model' }] }] };
+  const signal = new AbortController().signal;
+  ctx.typertGateway.invoke = async input => {
+    assert.deepEqual(input, { namespace: 'models', method: 'catalog', args: {}, peer: bridge.peer, signal });
+    return catalog;
+  };
+  assert.deepEqual(await bridge.rpc('models', {}, signal), catalog);
+});
+
 test('snapshot uses official follow opening and cancels its temporary subscription', async t => {
   const { bridge, calls } = fixture(); t.after(() => bridge.close());
   const snapshot = await bridge.rpc('snapshot', { sessionId: 's' });
@@ -780,28 +791,52 @@ test('uploads use native session-scoped receipts and accept the declared 20 MiB 
 });
 
 
-test('native plan selection precedes prompt, restores pending mode and skips accepted replay', async t => {
+test('scoped plan command precedes queued input and skips unchanged or replayed selections', async t => {
   const { bridge, ctx, calls } = fixture(); t.after(() => bridge.close());
-  const agent = { session: {} }; let active = false; const selections = [];
-  ctx.get = name => name === 'planMode' ? {
-    set(actual, value) { assert.equal(actual, agent); selections.push(value); active = value; },
-    get() { return { active: false, pending: active }; },
-  } : undefined;
+  const agent = { session: {} }; let pending = false, hasPlanCommand = true; const selections = [];
+  const plan = () => ({ active: false, pending });
+  const invoke = ctx.typertGateway.invoke;
+  ctx.typertGateway.invoke = input => input.method === 'projections'
+    ? { values: { plan: plan() } } : invoke(input);
+  ctx.typertGateway.stream = async () => (async function* () {
+    yield { type: 'snapshot', records: [], cursor: 7, projections: { values: { plan: plan() } } };
+  })();
+  const commands = {
+    find(actual, name) {
+      assert.equal(actual, agent); assert.equal(name, 'plan');
+      return hasPlanCommand ? { definitionId: '@deepseek-ai/dsh-plan-mode' } : undefined;
+    },
+    async execute(actual, line, attachments) {
+      assert.equal(actual, agent); assert.deepEqual(attachments, []);
+      selections.push(line); pending = line === '/plan';
+      return { result: { kind: 'success' } };
+    },
+  };
+  ctx.get = name => name === 'commands' ? commands : undefined;
   ctx.agents = new Map([['s', agent]]);
   ctx.sessionController = { async resolveAgent() { return { agent }; } };
   const realRpc = bridge.rpc.bind(bridge); let accepted = false;
   bridge.rpc = async (method, params, signal) => method === 'receipt' ? { accepted } : realRpc(method, params, signal);
   assert.ok((await bridge.rpc('status')).capabilities.includes('session.plan'));
+  await bridge.rpc('prompt', { sessionId: 's', requestId: 'baseline', text: 'Start', collaborationMode: 'default' });
+  assert.deepEqual(selections, []);
   await bridge.rpc('prompt', { sessionId: 's', requestId: 'p', text: 'Plan', collaborationMode: 'plan' });
-  assert.deepEqual(selections, [true]);
+  assert.deepEqual(selections, ['/plan']);
   assert.equal(calls.at(-1).args.request.mode, 'queue');
   assert.deepEqual((await bridge.rpc('snapshot', { sessionId: 's' })).plan, { active: false, pending: true });
   accepted = true;
   await bridge.rpc('prompt', { sessionId: 's', requestId: 'p', text: 'Plan', collaborationMode: 'default' });
-  assert.deepEqual(selections, [true]);
+  assert.deepEqual(selections, ['/plan']);
   accepted = false;
   await bridge.rpc('prompt', { sessionId: 's', requestId: 'q', text: 'Act', collaborationMode: 'default' });
-  assert.deepEqual(selections, [true, false]);
+  assert.deepEqual(selections, ['/plan', '/plan off']);
+  hasPlanCommand = false;
+  const prior = calls.length;
+  await assert.rejects(bridge.rpc('prompt', { sessionId: 's', requestId: 'r', text: 'Plan', collaborationMode: 'plan' }),
+    { code: 'unsupported', certainty: 'rejected' });
+  assert.equal(calls.length, prior);
+  await bridge.rpc('prompt', { sessionId: 's', requestId: 's', text: 'Act', collaborationMode: 'default' });
+  assert.deepEqual(selections, ['/plan', '/plan off']);
 });
 
 test('missing native plan service never admits a plan prompt', async t => {
