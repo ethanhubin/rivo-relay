@@ -257,11 +257,12 @@ function mediaCandidates(event) {
       result.push({ eventSeq: event.seq, blockIndex, imageIndex: 0, kind: 'attachment',
         mediaType: block.attachment.mediaType, name: displayName(block.attachment.name, 'image'), attachment: block.attachment });
     } else if (block?.type === 'text' && typeof block.text === 'string') {
-      let imageIndex = 0;
+      let imageIndex = 0, videoIndex = 0;
       for (const match of markdownDestinations(block.text)) {
         const destination = block.text.slice(match.start, match.end);
         let source = destination.replace(/\\([!"#$%&'()*+,\-./:;<=>?@[\]\\^_`{|}~])/g, '$1');
-        if (!match.image && !/\.(png|jpe?g|webp|gif|bmp|ico|svg|avif)(?:[?#].*)?$/i.test(source)) continue;
+        const video = !match.image && /\.mp4(?:[?#].*)?$/i.test(source);
+        if (!video && !match.image && !/\.(png|jpe?g|webp|gif|bmp|ico|svg|avif)(?:[?#].*)?$/i.test(source)) continue;
         if (/^file:/i.test(source)) {
           try { source = fileURLToPath(source); } catch { continue; }
         } else {
@@ -269,18 +270,21 @@ function mediaCandidates(event) {
           try { source = decodeURIComponent(source.split(/[?#]/,1)[0]); } catch { continue; }
         }
         if (!source || source.length > 4096 || /[\x00-\x1f\x7f]/.test(source)) continue;
-        result.push({ eventSeq: event.seq, blockIndex, imageIndex: imageIndex++, kind: 'markdown',
+        const locator = video ? { videoIndex: videoIndex++, mediaType: 'video/mp4' } : { imageIndex: imageIndex++ };
+        result.push({ eventSeq: event.seq, blockIndex, ...locator, kind: 'markdown',
           start: [...block.text.slice(0,match.start)].length, end: [...block.text.slice(0,match.end)].length,
           ...(match.referenceUses === undefined ? {} : { referenceUses: match.referenceUses.map(use => ({ ...use,
             start: [...block.text.slice(0,use.start)].length, end: [...block.text.slice(0,use.end)].length })) }),
-          name: displayName(source, 'image'), source });
+          name: displayName(source, video ? 'video.mp4' : 'image'), source });
       }
     }
   });
   return result;
 }
-function mediaMetadata(records) {
-  return (records ?? []).flatMap(row => mediaCandidates(row.event).map(({ source, attachment, ...value }) => value));
+function mediaMetadata(records, includeVideo) {
+  return (records ?? []).flatMap(row => mediaCandidates(row.event)
+    .filter(item => includeVideo || item.videoIndex === undefined)
+    .map(({ source, attachment, ...value }) => value));
 }
 function imageInfo(data, fileName) {
   // The Relay fully decodes these file formats, including bounded, non-executing
@@ -554,16 +558,18 @@ export class Bridge {
     const sessionId = string(params.sessionId, 'sessionId');
     const eventSeq = integer(params.eventSeq, 'eventSeq');
     const blockIndex = integer(params.blockIndex, 'blockIndex');
-    const imageIndex = params.imageIndex === undefined ? 0 : integer(params.imageIndex, 'imageIndex');
+    const video = params.videoIndex !== undefined;
+    const indexField = video ? 'videoIndex' : 'imageIndex';
+    const index = params[indexField] === undefined ? 0 : integer(params[indexField], indexField);
     // Only an exact locator is accepted. Neither paths nor attachment references
     // supplied by the caller confer authority to read a native file.
-    if (Object.keys(params).some(key => !['sessionId','eventSeq','blockIndex','imageIndex'].includes(key))) {
+    if (Object.keys(params).some(key => !['sessionId', 'eventSeq', 'blockIndex', indexField].includes(key))) {
       throw failure('invalid_argument', 'Media accepts an event locator only');
     }
     const page = await this.native('events', { address: { kind: 'session', sessionId }, throughSeq: eventSeq, maxMessages: 1 }, signal);
     const event = page?.records?.find(row => row.event?.seq === eventSeq)?.event;
-    const candidate = mediaCandidates(event).find(item => item.blockIndex === blockIndex && item.imageIndex === imageIndex);
-    if (!candidate) throw failure('media_not_found', 'No supported image at this event locator');
+    const candidate = mediaCandidates(event).find(item => item.blockIndex === blockIndex && item[indexField] === index);
+    if (!candidate) throw failure('media_not_found', video ? '找不到这条消息引用的 MP4 视频' : 'No supported image at this event locator');
     let data;
     if (candidate.kind === 'attachment') {
       const value = await this.native('attachment', { sessionId, attachment: candidate.attachment }, signal);
@@ -588,7 +594,7 @@ export class Bridge {
         const target = await fs.resolve(candidate.source, { ...(cwd === undefined ? {} : { cwd }), signal });
         const stat = async () => {
           const info = await fs.stat(target, signal);
-          if (info?.type !== 'file') throw failure('media_not_found', 'Referenced image file is unavailable');
+          if (info?.type !== 'file') throw failure('media_not_found', video ? 'DSH 主机找不到链接指向的视频文件' : 'Referenced image file is unavailable');
           return { absolutePath: fs.processPath(target), version: info.version, bytes: info.size };
         };
         invoke = async (method, extra = {}) => {
@@ -602,7 +608,7 @@ export class Bridge {
       const before = await invoke('stat');
       if (!record(before) || typeof before.version !== 'string' || !before.version
           || !Number.isSafeInteger(before.bytes) || before.bytes < 1 || before.bytes > MAX_FILE) {
-        throw failure('invalid_media', 'Image size or version is unavailable or exceeds limit');
+        throw failure('invalid_media', video ? '视频大小或版本无效，当前支持最大 20 MiB 的本地 MP4' : 'Image size or version is unavailable or exceeds limit');
       }
       const chunks = [];
       for (let offset = 0; offset < before.bytes;) {
@@ -611,19 +617,23 @@ export class Bridge {
         const part = await invoke('readBytes', { options: { range: { offset, length } } });
         if (!(part?.data instanceof Uint8Array) || part.offset !== offset || part.version !== before.version
             || part.bytes !== before.bytes || part.data.byteLength !== length) {
-          throw failure('media_changed', 'Image changed while being read');
+          throw failure('media_changed', video ? '视频在读取期间发生变化' : 'Image changed while being read');
         }
         chunks.push(Buffer.from(part.data)); offset += length;
       }
       const after = await invoke('stat');
       if (after.version !== before.version || after.bytes !== before.bytes || after.absolutePath !== before.absolutePath) {
-        throw failure('media_changed', 'Image changed while being read');
+        throw failure('media_changed', video ? '视频在读取期间发生变化' : 'Image changed while being read');
       }
       data = Buffer.concat(chunks);
     }
     signal.throwIfAborted();
     if (this.closed) throw failure('disconnected', 'Bridge is closed');
-    const info = imageInfo(data, candidate.kind === 'markdown' ? candidate.name : undefined);
+    if (video && (data.length < 16 || data.toString('ascii', 4, 8) !== 'ftyp'
+        || data.readUInt32BE(0) < 16 || data.readUInt32BE(0) > data.length)) {
+      throw failure('invalid_media', '链接指向的文件不是可读取的 MP4 容器');
+    }
+    const info = video ? { mediaType: 'video/mp4' } : imageInfo(data, candidate.kind === 'markdown' ? candidate.name : undefined);
     if (candidate.attachment && (info.mediaType !== candidate.attachment.mediaType || info.width !== candidate.attachment.width || info.height !== candidate.attachment.height)) {
       throw failure('invalid_media', 'Image dimensions or format differ from its reference');
     }
@@ -670,7 +680,7 @@ export class Bridge {
     if (this.closed) throw failure('disconnected', 'Bridge is closed');
     if (!record(params)) throw failure('invalid_argument', 'params must be an object');
     if (method === 'status') return { connected: true, generation: this.generation, protocol: 1, supportedRuntimeVersion: manifest.engines.dsh,
-      capabilities: ['media.read', 'session.models', 'session.settings', 'attachments.images',
+      capabilities: ['media.read', 'media.video', 'session.models', 'session.settings', 'attachments.images',
         ...(this.supportsQueue() ? ['session.queue.native'] : []),
         ...(typeof this.ctx.get?.('commands')?.execute === 'function' ? ['session.plan'] : []),
         ...(typeof this.ctx.fileUploads?.uploadStream === 'function' ? ['files.upload'] : [])],
@@ -825,7 +835,7 @@ export class Bridge {
       const plan = typeof projectedPlan?.active === 'boolean' ? { active: projectedPlan.active,
           ...(projectedPlan.pending === true ? { pending: !projectedPlan.active } : {}) } : null;
       return { generation: this.generation, cursor: readCursor, page, state, selected, plan, queue: pendingQueue,
-        media: mediaMetadata(page.records),
+        media: mediaMetadata(page.records, params.includeVideo === true),
         requests: [...this.pending.values()].filter(p => p.value.sessionId === sessionId).map(p => p.value) };
     }
     if (method === 'receipt') {

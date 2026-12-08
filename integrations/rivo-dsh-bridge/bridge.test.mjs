@@ -462,6 +462,36 @@ test('reference media re-resolves only the native history definition, without tr
   await assert.rejects(bridge.rpc('media', { sessionId: 's', eventSeq: 2, blockIndex: 0, imageIndex: 1 }), /No supported image/);
 });
 
+test('local MP4 links use separate locators and are only advertised to an opted-in Relay', async t => {
+  const { bridge, ctx } = fixture(); t.after(() => bridge.close());
+  const file = '/outside/演示 视频.mp4';
+  const body = `[播放](<${file}>) ![图](/outside/frame.png) [在线](https://example.org/remote.mp4) \`[示例](/no.mp4)\``;
+  const event = { seq: 2, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: body }] } } };
+  const mp4 = Buffer.from('000000186674797069736f6d0000020069736f6d61766331', 'hex');
+  let raw = mp4;
+  ctx.typertGateway.stream = async () => (async function* () { yield { type: 'snapshot', records: [{ event }] }; })();
+  ctx.typertGateway.invoke = async input => {
+    if (input.method === 'state') return {};
+    if (input.method === 'events') return { records: [{ event }] };
+    assert.equal(input.args.path, file);
+    const info = { absolutePath: file, version: 'v1', bytes: raw.length };
+    return input.method === 'stat' ? info : { ...info, offset: 0, data: raw };
+  };
+  assert.deepEqual((await bridge.rpc('snapshot', { sessionId: 's' })).media.map(item => item.imageIndex), [0]);
+  const { media } = await bridge.rpc('snapshot', { sessionId: 's', includeVideo: true });
+  assert.deepEqual(media.map(item => [item.videoIndex, item.imageIndex]), [[0, undefined], [undefined, 0]]);
+  assert.equal([...body].slice(media[0].start, media[0].end).join(''), file);
+  assert.equal(media[0].source, undefined);
+  const locator = { sessionId: 's', eventSeq: 2, blockIndex: 0, videoIndex: 0 };
+  const result = await bridge.rpc('media', locator);
+  assert.equal(result.mediaType, 'video/mp4');
+  assert.equal(result.data, mp4.toString('base64'));
+  await assert.rejects(bridge.rpc('media', { ...locator, imageIndex: 0 }), /locator only/);
+  await assert.rejects(bridge.rpc('media', { ...locator, videoIndex: 1 }), { code: 'media_not_found' });
+  raw = PNG;
+  await assert.rejects(bridge.rpc('media', locator), { code: 'invalid_media' });
+});
+
 test('media reads the exact historical attachment and checks content identity', async t => {
   const { bridge, ctx, calls } = fixture(); t.after(() => bridge.close());
   let payload = PNG.toString('base64');

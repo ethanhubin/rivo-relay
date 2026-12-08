@@ -374,7 +374,11 @@ class DshService:
     def _snapshot(self, sid, attempt=0):
         with self._lock:
             epoch, generation = self._control_epoch, self._generation
-        first = self._call('snapshot', {'sessionId': sid, 'maxMessages': 100})
+            include_video = 'media.video' in self._features
+        query = {'sessionId': sid, 'maxMessages': 100}
+        if include_video:
+            query['includeVideo'] = True
+        first = self._call('snapshot', query)
         with self._lock:
             if self._generation != generation:
                 raise CodexError('DSH runtime changed during read', code='history_changed', http_status=409)
@@ -399,7 +403,7 @@ class DshService:
             if not page.get('hasMore'):
                 break
             before = min(record['event']['seq'] for record in page['records'])
-            older = self._call('snapshot', {'sessionId': sid, 'beforeSeq': before, 'throughSeq': cut, 'maxMessages': 100})
+            older = self._call('snapshot', {**query, 'beforeSeq': before, 'throughSeq': cut})
             if older['generation'] != first['generation']:
                 raise CodexError('DSH runtime changed during history read', code='history_changed', http_status=409)
             page = older['page']
@@ -682,14 +686,21 @@ class DshService:
     def prepare_download(self, path, range_header=None, if_range=None):
         from .media import parse_source, download
         locator = parse_source(path)
-        self._require_feature('media.read')
+        video = 'videoIndex' in locator
+        self._require_feature('media.video' if video else 'media.read')
         with self._lock:
             generation = self._generation
-        result = self._call('media', locator)
+        try:
+            result = self._call('media', locator)
+        except CodexError as error:
+            if video and error.code == 'media_not_found':
+                from ..media import MediaError
+                raise MediaError('DSH 主机找不到链接指向的视频文件', code=error.code, http_status=404) from error
+            raise
         with self._lock:
             if not self._connected or self._generation != generation:
-                raise CodexError('DSH 图片读取期间运行时已变化', code='dsh_disconnected')
-        return download(result, generation=generation, range_header=range_header, if_range=if_range)
+                raise CodexError('DSH 媒体读取期间运行时已变化', code='dsh_disconnected')
+        return download(result, generation=generation, range_header=range_header, if_range=if_range, video=video)
 
     def _project_contains(self, project_id, session_id):
         return any(row['workspaceId'] == project_id and session_id in row.get('sessionIds', [])

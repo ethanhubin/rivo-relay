@@ -33,12 +33,26 @@ class CodexVideoUiTest {
 
     @Test fun chatVideoLinkPlaysOnNodeWithMediaOnlyAccess() {
         val source = "https://media.example/demo.mp4?version=1"
+        openChatVideoLink(source, source)
+    }
+
+    @Test fun projectedLocalMp4LinkPlaysWithoutNodeFileAccess() {
+        val source = "https://dsh-attachment.invalid/v1/demo/2/0/0/video.mp4"
+        openChatVideoLink(source, "<$source>")
+    }
+
+    @Test fun missingLocalMp4LinkOpensPreviewWithNodeError() {
+        val source = "https://dsh-attachment.invalid/v1/demo/2/0/0/video.mp4"
+        openChatVideoLink(source, "<$source>", missingMessage = "DSH 主机找不到链接指向的视频文件")
+    }
+
+    private fun openChatVideoLink(source: String, destination: String, missingMessage: String? = null) {
         val bytes = InstrumentationRegistry.getInstrumentation().context.assets.open("media-fixture.mp4").use { it.readBytes() }
         val capabilities = RuntimeCapabilities.from(JSONObject(
             """{"schemaVersion":1,"operations":{"media.read":{"supported":true,"available":true}}}"""
         ))
         val snapshot = sessionSnapshot(JSONObject(
-            """{"thread":{"id":"media-only","turns":[{"id":"turn","items":[{"id":"reply","type":"agentMessage","text":"[打开视频]($source)"}]}]}}"""
+            """{"thread":{"id":"media-only","turns":[{"id":"turn","items":[{"id":"reply","type":"agentMessage","text":"[打开视频]($destination)"}]}]}}"""
         ))
         MockWebServer().use { server ->
             server.dispatcher = object : Dispatcher() {
@@ -47,6 +61,10 @@ class CodexVideoUiTest {
                     if (url?.encodedPath != "/v1/media/content" || url.queryParameter("source") != source) {
                         return MockResponse().setResponseCode(404)
                     }
+                    if (missingMessage != null) return MockResponse().setResponseCode(404)
+                        .setHeader("Content-Type", "application/json")
+                        .setBody(JSONObject().put("error", JSONObject().put("code", "media_not_found")
+                            .put("message", missingMessage)).toString())
                     return MockResponse().setHeader("Content-Type", "video/mp4").setBody(Buffer().write(bytes))
                 }
             }
@@ -58,6 +76,10 @@ class CodexVideoUiTest {
                     onEarlier = {}, readFile = { error("Expected the media endpoint") }, mediaApi = api)
             } } }
             compose.onNodeWithText("打开视频").performTouchInput { click() }
+            if (missingMessage != null) {
+                compose.waitUntil(10_000) { compose.onAllNodesWithText(missingMessage).fetchSemanticsNodes().isNotEmpty() }
+                return@use
+            }
             compose.waitUntil(10_000) {
                 compose.onAllNodesWithTag("fullscreen_video_player").fetchSemanticsNodes().isNotEmpty() &&
                     compose.onAllNodesWithTag("fullscreen_video_preview").fetchSemanticsNodes().isEmpty()

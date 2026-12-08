@@ -320,7 +320,7 @@ class RelayApi(private val base: String, private val token: String = "", private
     suspend fun cachedFile(cacheDirectory: java.io.File, path: String, progress: (Long, Long) -> Unit): java.io.File = downloadRead {
         ResumableDownload.get(java.io.File(cacheDirectory, "downloads"), "$base\u0000$token", path,
             transfers,
-            request("/v1/files/download?path=" + encoded(path)), progress)
+            request("/v1/files/download?path=" + encoded(path)), progress = progress)
     }
 
     private var sharedImages: coil.ImageLoader? = null
@@ -340,7 +340,7 @@ class RelayApi(private val base: String, private val token: String = "", private
     suspend fun cachedMedia(cacheDirectory: java.io.File, source: String, progress: (Long, Long) -> Unit): java.io.File = downloadRead {
         ResumableDownload.get(java.io.File(cacheDirectory, "downloads"), "$base\u0000$token", "media:$source",
             transfers,
-            mediaRequest(source), progress)
+            mediaRequest(source), nodeErrors = true, progress = progress)
     }
 
     /** PCM chunks are writes: cancellation propagates and the transport never retries. */

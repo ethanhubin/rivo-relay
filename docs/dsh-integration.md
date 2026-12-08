@@ -2,7 +2,7 @@
 
 本方案让 Rivo 节点连接正在运行的 DSH Web/Desktop Host，Android 继续使用原有节点、项目、会话和审批界面。DSH 保持历史与执行权威，Rivo 负责扫码鉴权、移动显示和提交核对。一个验证节点使用独立的 Rivo workspace 与端口，避免替换现有 Codex 节点。
 
-当前插件 `0.2.2` 适配 DeepSeek Harness `0.2.3-alpha.4`。使用旧版 DSH 的节点可继续使用与其版本匹配的桥接包。此前验收见 [rc.1 扫码与模拟器验证](../验证记录/DSH-Integration-2026-11-11/README.md)和 [rc.2 聊天、审批与更新验证](../验证记录/DSH-Update-Readiness-2026-11-11/README.md)。
+当前插件 `0.2.3` 适配 DeepSeek Harness `0.2.3-alpha.4`。使用旧版 DSH 的节点可继续使用与其版本匹配的桥接包。此前验收见 [rc.1 扫码与模拟器验证](../验证记录/DSH-Integration-2026-11-11/README.md)和 [rc.2 聊天、审批与更新验证](../验证记录/DSH-Update-Readiness-2026-11-11/README.md)。
 
 ## 先核实并更新实际运行时
 
@@ -26,7 +26,7 @@ python3 scripts/verify-dsh.py \
 ```sh
 mkdir -p "$PWD/workspace/artifacts"
 npm pack ./integrations/rivo-dsh-bridge --pack-destination "$PWD/workspace/artifacts"
-dsh plugin --profile desktop add "$PWD/workspace/artifacts/rivo-dsh-bridge-0.2.2.tgz"
+dsh plugin --profile desktop add "$PWD/workspace/artifacts/rivo-dsh-bridge-0.2.3.tgz"
 ```
 
 从旧版迁移时，先停用之前手动添加的 `index.mjs` 插件行，释放原桥 socket，再安装 bundle。确认「插件 → Rivo Relay」已启用。桥使用 DSH 当前 Host 的原生会话服务；桥接 socket 默认为 `$DSH_HOME/rivo/bridge.sock`，未设置 `DSH_HOME` 时使用 `~/.dsh/rivo/bridge.sock`。
@@ -78,6 +78,7 @@ cd client/android
 - 未承接的原生问题和已交回 DSH 的审批显示具体待处理提示，需在 DSH 客户端完成；手机单独离线不会使仍在轮询的 Relay 审批租约失效。历史失败、重试诊断和实时思考内容使用 APP 现有消息展示。
 - 停止操作携带期望轮次，在 DSH 进程内核对同一轮次后同步取消，避免旧停止按钮误取消随后开始的新任务。
 - 历史图片保留原生附件与 Markdown 文件引用，复用 APP 图片预览、保存和分享。媒体引用绑定会话、事件及图片位置；读取使用 DSH 自身附件服务或文件预览 provider，支持其可读的已引用工作区外文件与符号链接。不会把 `media.read` 等同于任意文件读取权限。
+- 更新 Relay 和桥接插件后，历史 Markdown 链接引用的本地 MP4 可在 Android 会话中打开，单个视频上限 20 MiB。视频使用独立于图片的会话事件定位，源文件移动或删除后会在预览中显示读取错误。
 - 模型和推理强度取自 DSH 原生目录及会话设置，不套用 Codex 的固定选项。DSH 的 `selectModel` 会同时保存未来会话默认模型，这是原生行为；模型变更与后续输入不是原子事务，输入失败后已选模型可能保留。Rivo 不展示 DSH 不支持的 Codex 快速模式和权限选项。
 - 图片输入使用原生 image block，普通文件使用原生会话上传回执。新会话和已有会话的文件先放在 Rivo 私有暂存区，发送时绑定确切会话和提交 ID；项目附件须核对目标会话归属。未知上传结果不会自动重传，已接收输入仍按原生 requestId 核对。
 - 节点通过 `capabilities.limits.maxAttachmentBytes` 声明附件上限，APP 在准备与读取文件时执行限制。历史图片定位跳过代码示例，引用式图片转换为内联展示；预览和下载独立于通用文件权限，编辑入口只对编辑器支持的格式显示。
