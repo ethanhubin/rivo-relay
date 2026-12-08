@@ -234,7 +234,14 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
     LaunchedEffect(settingsUnavailable) {
         if (settingsUnavailable) settingsOpen = false
     }
-    fun openFile(path: String) { if (capabilities.allows("files.read") || capabilities.allows("media.read") && isMediaImageSource(path)) { fileAction = null; filePath = path } }
+    fun canOpenFile(path: String): Boolean = capabilities.allows("files.read") ||
+        (capabilities.allows("media.read") && mediaLinkPreviewKind(path) != null)
+    fun openFile(path: String) {
+        if (canOpenFile(path)) {
+            fileAction = null
+            filePath = path
+        }
+    }
     var pendingImageUris by androidx.compose.runtime.saveable.rememberSaveable(state.id) { mutableStateOf(arrayListOf<String>()) }
     fun addImages(uris: List<android.net.Uri>) {
         val targetId = state.id
@@ -482,6 +489,11 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
     val saveFile: (String) -> Unit = { fileAction = FileAction.SAVE; filePath = it }
     fun openSettings() { if (inputLocked || !capabilities.allows("session.settings")) return; settingsOpen = !settingsOpen; if (settingsOpen) { focus.clearFocus(); keyboard?.hide(); if (capabilities.allows("session.models")) onLoadModels() } }
 
+    val dshModel = snapshot?.settings?.string("model").orEmpty().startsWith(DSH_MODEL_PREFIX)
+    LaunchedEffect(state.id, dshModel, capabilities.allows("session.models")) {
+        if (pendingTitle == null && dshModel && models.isEmpty() && capabilities.allows("session.models")) onLoadModels()
+    }
+
     val mediaCache: NativeCachedDownload? = mediaClient?.let { client ->
         { path, progress ->
             if (isHttpWebLink(path) || path.startsWith("/v1/media/")) client.cached(mediaContext, path, progress)
@@ -498,7 +510,7 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
             Column(Modifier.clickable(onClick = ::openSettings).testTag("conversation_status")) { Text("新会话", style = MaterialTheme.typography.titleLarge); Text(pendingTitle, style = MaterialTheme.typography.bodySmall) }
         } else NativeChatHeader(state, usage, onBack, ::openSettings, onRefresh, { developerOpen = true }, { stopConfirm = true },
             !busy && !blocked && !state.stale && canOperate, pinned, canManage, onPin, onArchive,
-            onWriterAction, writerBusy || busy || blocked, takeoverBlockedReason, recoveryState, onDelete, capabilities)
+            onWriterAction, writerBusy || busy || blocked, takeoverBlockedReason, recoveryState, onDelete, capabilities, models)
         // Keep a 2.dp gap below the quota bar and reserve the strip during revalidation.
         Box(Modifier.fillMaxWidth()
             .padding(horizontal = dev.rivo.relay.ui.theme.RivoSpacing.Page)
@@ -958,7 +970,12 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
                 snapshot?.queue?.any { it.id == task.id && it.nativeRevision == task.nativeRevision } == true,
             modifier = Modifier.testTag("queue_remove")) { Text(if (task.recoveryRequired) "确认忽略" else "确认撤回") } },
         dismissButton = { TextButton(onClick = { removingQueue = null }) { Text("取消") } }) }
-    filePath?.takeIf { capabilities.allows("files.read") || capabilities.allows("media.read") && isMediaImageSource(it) }?.let { FilePreviewDialog(it, readFile, downloadFile, initialAction = fileAction, forceKind = FileOpenKind.IMAGE.takeIf { _ -> isMediaImageSource(it) }) { filePath = null; fileAction = null } }
+    filePath?.takeIf(::canOpenFile)?.let { path ->
+        FilePreviewDialog(path, readFile, downloadFile, initialAction = fileAction, forceKind = mediaLinkPreviewKind(path)) {
+            filePath = null
+            fileAction = null
+        }
+    }
     if (workspaceFileDialog && capabilities.allows("files.browse") && !inputLocked) WorkspaceFilePicker(cwd, readDirectory,
         onDismiss = { workspaceFileDialog = false }, onSelect = { file ->
             if (files.size < 16 && files.none { it.string("path") == file.string("path") }) files = files + file

@@ -73,7 +73,8 @@ class CodexLatestParityUiTest {
         // Saving presets requires known native permissions; missing values must
         // remain disabled rather than being silently converted into defaults.
         val known = snapshot().let { it.copy(settings = JSONObject(it.settings.toString())
-            .put("sandbox", JSONObject().put("type", "workspaceWrite")).put("approvalPolicy", "on-request")) }
+            .put("sandbox", JSONObject().put("type", "workspaceWrite")).put("approvalPolicy", "on-request")
+            .put("approvalsReviewer", "user")) }
         compose.setContent { RivoTheme { Surface(Modifier.fillMaxSize().systemBarsPadding()) { ChatScreen(SessionState(id = "latest", snapshot = known), false, false, models, {},
             onSend = { _, _, _, _ -> }, onStop = {}, onRespond = { _, _ -> }, onRefresh = {}, onLoadModels = {}, onEarlier = {}, readFile = { JSONObject() },
             onSettingsChange = { edits += it }, onSaveDefaults = { defaults = it }, modelCatalogNotice = "当前使用最近可用选项") } } }

@@ -167,6 +167,12 @@ internal fun fileMimeType(path: String, declared: String = ""): String {
 internal fun isMediaImageSource(source: String): Boolean =
     (isHttpWebLink(source) || source.startsWith("/v1/media/")) && fileMimeType(source).startsWith("image/")
 
+internal fun mediaLinkPreviewKind(source: String): FileOpenKind? = when {
+    isMediaImageSource(source) -> FileOpenKind.IMAGE
+    isHttpWebLink(source) && fileOpenKind(source, fileMimeType(fileDisplayName(source))) == FileOpenKind.VIDEO -> FileOpenKind.VIDEO
+    else -> null
+}
+
 internal fun canEditMediaImage(source: String, declaredMime: String = ""): Boolean {
     val mime = if (source.startsWith("data:")) source.substringAfter("data:").substringBefore(';').substringBefore(',')
         else fileMimeType(source, declaredMime)
