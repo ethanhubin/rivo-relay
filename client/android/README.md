@@ -4,14 +4,14 @@ Android 客户端使用 Kotlin、Compose、StateFlow 和 OkHttp，单个 `:app` 
 
 ## 构建
 
-需要 JDK 17、Android SDK 37，配置 `JAVA_HOME` 和 `ANDROID_HOME` 后执行：
+需要 JDK 17 和 Android SDK 37。配置 `JAVA_HOME` 与 `ANDROID_HOME`，在 `client/android` 中执行以下命令。
 
 ```sh
 ./gradlew :app:assembleDebug
 ./gradlew :app:testDebugUnitTest
 ```
 
-APK 位于 `app/build/outputs/apk/debug/`。设备测试包使用 `:app:assembleDebugAndroidTest` 构建，实际执行范围见[验证记录](../../docs/validation.md)。
+可为 `:app:testDebugUnitTest` 加 `--tests <测试类>` 运行定向测试。APK 位于 `app/build/outputs/apk/debug/`。设备测试包使用 `:app:assembleDebugAndroidTest` 构建，设备检查见[验证指南](../../docs/validation.md)。
 
 ## 模块职责
 

@@ -33,6 +33,14 @@ cd Rivo-Relay
 
 配置 `gateway-client.json` 包含密钥，权限为 0600；workspace 不进入 Git。每个桌面节点使用一份独立接入密钥。同一密钥同时连接第二个桌面时网关拒绝连接，不会替换在线节点。
 
+## 手机配对二合一码
+
+扫描一次即可保存同一节点的直连与 VPS 中转地址。App 在自动模式下选择可用路径。
+
+1. 用浏览器打开系统信任的 VPS HTTPS APK 直链并安装。日常部署使用统一更新中心的已发布 APK；公开入口见[受信任的 HTTPS 配置](#公开受信任的-ip-https-入口)。
+2. 节点与 VPS 连接就绪后，使用原节点的 workspace、端口和运行时配置生成配对码。已运行节点使用 [Windows 发码命令](node-deployment.md#windows-发码)或 [macOS 与 Linux 发码命令](node-deployment.md#macos-与-linux-发码)。交付前检查 `artifacts/pairing.json` 的 v2 链接中 `direct`、`relay` 和 `pin` 均有值，再交付同目录下的 `pairing.png`。码有效期为 5 分钟，只能兑换一次。
+3. 在 Rivo 首次登录页或连接设置中扫描二维码。配对后打开项目并检查连接。
+
 ## VPS 部署
 
 在 VPS 上将仓库放入服务用户可访问的 `/opt/rivo-relay`，以 root 执行：
@@ -90,15 +98,9 @@ VPS 是可信中转端：手机到 VPS 为 HTTPS，桌面到 VPS 为固定证书
 - 主节点连接器：`~/Library/LaunchAgents/local.rivo-relay.gateway.plist`，连接器日志在 `workspace/local-node/logs/gateway*.log`。
 - 原 Relay 启动配置与数据库部署前备份：`workspace/gateway-deployment/`。此目录包含私有文件，不进入 Git。
 
-验证范围与限制见[历史验证归档说明](validation.md)；支持代码、回归测试、模拟器验证和真机验证应分别报告。
+Windows 双通道配对与后台服务检查见[节点验收](node-deployment.md#手机验收与维护)。
 
-### Windows 节点接入验证（2026-11-08）
-
-Windows 节点已使用独立接入凭据连接现有 VPS。`Rivo Relay Gateway` 无窗口计划任务通过共用 `rivo_relay.gateway node --attach --no-pair` 接入既有 Relay，不重启原生运行时。配置位于 Windows workspace 的 `gateway-client.json`；后台包装配置及日志位于 `workspace/windows-gateway/`。使用同一命令加 `--pair-only` 生成包含直连、VPS 和证书指纹的 v2 二维码，不再使用仅直连的旧 `rivo_relay pair` 命令。
-
-验证：真实 VPS 配对及授权节点读取成功，临时手机令牌已撤销；进程 Session 0、窗口句柄为 0。网关原有 17 项测试及新增双通道二维码回归测试通过。用户随后确认 Android 真机扫描双通道二维码配对成功。
-
-## 公开受信任的 IP HTTPS 入口（2026-11-09）
+## 公开受信任的 IP HTTPS 入口
 
 无域名部署可通过 Let's Encrypt 的 `shortlived` profile 签发 IP 证书。当前新增入口为 `https://134.175.156.219:8443`，用于浏览器与 App 普通文件链接；不需要安装私有 CA 或配置下载器指纹。原 `https://134.175.156.219:80` 仍使用原证书，兼容已配对手机和节点，不可直接替换其证书。
 

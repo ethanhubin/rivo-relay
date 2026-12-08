@@ -1,18 +1,16 @@
 # 文档导航
 
-当前行为以专题指南和源码为准；验证记录与发布说明描述当时的版本、环境和验证范围，不代表当前版本已经复测。
-
-源码结构见[架构](architecture.md)，客户端入口见 [Android 开发指南](../client/android/README.md)，运维工具见[脚本导航](../scripts/README.md)。
-
 ## 设计与开发
 
 - [Rivo Relay 产品说明](product.md)
 - [功能说明](feature-parity.md)
 - [Rivo Relay 当前架构](architecture.md)
+- [Android 开发指南](../client/android/README.md)
 - [Rivo Relay HTTP API](API.md)
 - [App 与节点兼容协议](api-compatibility.md)
 - [Android 会话同步状态](session-synchronization.md)
 - [目标模式会话](goal-mode.md)
+- [输入区上下文用量](implementation/context-usage.md)
 - [Codex Desktop bridge](codex-desktop-bridge.md)
 - [DSH 既有运行时接入](dsh-integration.md)
 - [多运行时接入架构与迁移方案](multi-runtime-architecture.md)
@@ -25,12 +23,15 @@
 ## 部署与更新
 
 - [在其他电脑部署节点](node-deployment.md)
+- [脚本导航](../scripts/README.md)
 - [VPS 中转与 Tailscale 双通道](vps-gateway.md)
+- [手机配对及 APK 下载](vps-gateway.md#手机配对二合一码)
 - [VPS 统一更新](central-updates.md)
-- [Tailscale 节点更新与发布](node-updates.md)
+- [发布 CLI 与恢复](node-updates.md)
+- [节点监控](fleet-monitoring.md)
+- [公网下载诊断](operations/download-observability.md)
+- [共享语音识别](shared-asr.md)
 
-## 验证与历史
+## 验证
 
-- [验证记录与清理说明](validation.md)
-- [节点更新验证](validation-node-updates-20261110.md)
-- [更新与启动验证](validation-update-startup-20261110.md)
+- [验证指南](validation.md)
