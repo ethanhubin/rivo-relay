@@ -66,7 +66,7 @@ class ChatInteractionParityUiTest {
         evidence("chat-settings-popup")
         // Compose's node gesture injection targets its owner directly. Use WindowManager dispatch
         // so the modal dialog receives the outside tap as a real touch would.
-        val titleCenter = compose.onNodeWithTag("conversation_title").fetchSemanticsNode().boundsInWindow.center
+        val titleCenter = compose.onNodeWithTag("conversation_title", useUnmergedTree = true).fetchSemanticsNode().boundsInWindow.center
         val windowOrigin = IntArray(2)
         compose.runOnIdle { compose.activity.window.decorView.getLocationOnScreen(windowOrigin) }
         val screenX = titleCenter.x + windowOrigin[0]

@@ -108,7 +108,7 @@ internal fun NativeWriterStatus(state: SessionState, nodeName: String, busy: Boo
 internal fun NativeChatHeader(state: SessionState, usage: CodexUsage?, onBack: () -> Unit, onSettings: () -> Unit,
     onRefresh: () -> Unit, onReview: () -> Unit, onStop: () -> Unit, canStop: Boolean,
     pinned: Boolean, canManage: Boolean, onPin: ((Boolean) -> Unit)?, onArchive: (() -> Unit)?,
-    onWriterAction: ((String) -> Unit)? = null, writerBusy: Boolean = false, writerBlockedReason: String? = null, recoveryState: RecoveryState? = null, onDelete: (() -> Unit)? = null, capabilities: dev.rivo.relay.data.RuntimeCapabilities = dev.rivo.relay.data.RuntimeCapabilities.Legacy) {
+    onWriterAction: ((String) -> Unit)? = null, writerBusy: Boolean = false, writerBlockedReason: String? = null, recoveryState: RecoveryState? = null, onDelete: (() -> Unit)? = null, capabilities: RuntimeCapabilities = RuntimeCapabilities.Legacy, models: List<JSONObject> = emptyList()) {
     val snapshot = state.snapshot
     val context = LocalContext.current
     var confirmDelete by remember(state.id) { mutableStateOf(false) }
@@ -122,7 +122,10 @@ internal fun NativeChatHeader(state: SessionState, usage: CodexUsage?, onBack: (
     val activeSettings = snapshot?.let { current -> current.turnSettings.firstOrNull { it.turnId == current.activeTurnId } }
     val model = activeSettings?.model ?: snapshot?.settings?.string("model").orEmpty()
     val effort = activeSettings?.effort ?: snapshot?.settings?.string("reasoningEffort").orEmpty()
-    val configuration = listOf(model, effort).filter(String::isNotBlank).joinToString(" · ").ifBlank { snapshot?.nativeRuntime?.string("displayName")?.takeIf(String::isNotBlank) ?: "运行时" }
+    val modelLabel = if (model.startsWith(DSH_MODEL_PREFIX)) {
+        modelDisplay(model, models.firstOrNull { it.catalogModelId() == model }).identityLabel
+    } else model
+    val configuration = listOf(modelLabel, effort).filter(String::isNotBlank).joinToString(" · ").ifBlank { snapshot?.nativeRuntime?.string("displayName")?.takeIf(String::isNotBlank) ?: "运行时" }
     val status = state.syncStatusLabel()
     Box(Modifier.fillMaxWidth().height(64.dp).testTag("conversation_header")) {
         Row(Modifier.fillMaxSize().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically,
@@ -201,17 +204,13 @@ internal fun NativeComposerSettings(settings: JSONObject?, models: List<JSONObje
     defaultSettings: JSONObject? = null, onSaveDefaults: ((JSONObject) -> Unit)? = null, catalogNotice: String? = null, capabilities: RuntimeCapabilities = RuntimeCapabilities.Legacy) {
     Column(Modifier.verticalScroll(rememberScrollState()).padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(if (savesToSession) "会话设置" else "下一项任务", style = MaterialTheme.typography.titleSmall)
-        val modelOptions = models.map { model ->
-            val id = model.string("model").ifBlank { model.string("id") }
-            id to model.string("displayName").ifBlank { id }
-        }
         val effectiveModel = selectedModel ?: settings?.string("model")?.takeIf(String::isNotBlank)
-            ?: models.firstOrNull { it.optBoolean("isDefault") }?.let { it.string("model").ifBlank { it.string("id") } }
-        val capability = models.firstOrNull { it.string("model").ifBlank { it.string("id") } == effectiveModel }
+            ?: models.firstOrNull { it.optBoolean("isDefault") }?.catalogModelId()
+        val capability = models.firstOrNull { it.catalogModelId() == effectiveModel }
         val effectiveEffort = selectedEffort ?: settings?.string("reasoningEffort")?.takeIf(String::isNotBlank)
             ?: reasoningEffortForModel(capability, null)
-        SettingsSelector("模型", modelOptions.firstOrNull { it.first == effectiveModel }?.second ?: effectiveModel ?: "正在读取默认模型",
-            modelOptions, enabled, "composer_model", onModel)
+        ModelPickerField(models, effectiveModel, "正在读取默认模型", enabled, "composer_model", onModel,
+            catalogNotice = catalogNotice)
         val efforts = capability?.objects("supportedReasoningEfforts").orEmpty().map { it.string("reasoningEffort") }.filter(String::isNotBlank)
         if (efforts.isNotEmpty()) SettingsSelector("思考强度", effectiveEffort ?: "正在读取默认强度", efforts.map { it to it },
             enabled, "composer_effort", onEffort)
@@ -272,7 +271,7 @@ internal fun NewSessionSettings(models: List<JSONObject>, model: String?, effort
     onModel: (String?) -> Unit, onEffort: (String?) -> Unit,
     onSandbox: (String?) -> Unit, onApproval: (String?) -> Unit, workspace: (@Composable () -> Unit)? = null,
     serviceTier: String?, onServiceTier: (String?) -> Unit, defaultSettings: JSONObject? = null, onSaveDefaults: ((JSONObject) -> Unit)? = null, capabilities: RuntimeCapabilities = RuntimeCapabilities.Legacy) {
-    val capability = models.firstOrNull { it.string("model").ifBlank { it.string("id") } == model }
+    val capability = models.firstOrNull { it.catalogModelId() == model }
     val efforts = capability?.objects("supportedReasoningEfforts").orEmpty()
         .map { it.string("reasoningEffort") }.filter(String::isNotBlank)
     Column(Modifier.fillMaxWidth().heightIn(max = 340.dp)
@@ -297,11 +296,7 @@ internal fun NewSessionSettings(models: List<JSONObject>, model: String?, effort
                         it()
                         HorizontalDivider(Modifier.padding(horizontal = 16.dp))
                     }
-                    SettingsPanelRow("模型", capability?.string("displayName")?.takeIf(String::isNotBlank)
-                        ?: model ?: "沿用节点默认",
-                        models.map {
-                            it.string("model").ifBlank { it.string("id") } to it.string("displayName").ifBlank { it.string("model").ifBlank { it.string("id") } }
-                        }, enabled, "new_session_model", onModel)
+                    ModelPickerField(models, model, "沿用节点默认", enabled, "new_session_model", onModel)
                     HorizontalDivider(Modifier.padding(horizontal = 16.dp))
                     SettingsPanelRow("思考强度", effort ?: "沿用节点默认",
                         efforts.map { it to it }, enabled, "new_session_effort", onEffort)

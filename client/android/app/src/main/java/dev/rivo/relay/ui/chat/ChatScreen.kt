@@ -489,6 +489,11 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
     val saveFile: (String) -> Unit = { fileAction = FileAction.SAVE; filePath = it }
     fun openSettings() { if (inputLocked || !capabilities.allows("session.settings")) return; settingsOpen = !settingsOpen; if (settingsOpen) { focus.clearFocus(); keyboard?.hide(); if (capabilities.allows("session.models")) onLoadModels() } }
 
+    val dshModel = snapshot?.settings?.string("model").orEmpty().startsWith(DSH_MODEL_PREFIX)
+    LaunchedEffect(state.id, dshModel, capabilities.allows("session.models")) {
+        if (pendingTitle == null && dshModel && models.isEmpty() && capabilities.allows("session.models")) onLoadModels()
+    }
+
     val mediaCache: NativeCachedDownload? = mediaClient?.let { client ->
         { path, progress ->
             if (isHttpWebLink(path) || path.startsWith("/v1/media/")) client.cached(mediaContext, path, progress)
@@ -505,7 +510,7 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
             Column(Modifier.clickable(onClick = ::openSettings).testTag("conversation_status")) { Text("新会话", style = MaterialTheme.typography.titleLarge); Text(pendingTitle, style = MaterialTheme.typography.bodySmall) }
         } else NativeChatHeader(state, usage, onBack, ::openSettings, onRefresh, { developerOpen = true }, { stopConfirm = true },
             !busy && !blocked && !state.stale && canOperate, pinned, canManage, onPin, onArchive,
-            onWriterAction, writerBusy || busy || blocked, takeoverBlockedReason, recoveryState, onDelete, capabilities)
+            onWriterAction, writerBusy || busy || blocked, takeoverBlockedReason, recoveryState, onDelete, capabilities, models)
         // Keep a 2.dp gap below the quota bar and reserve the strip during revalidation.
         Box(Modifier.fillMaxWidth()
             .padding(horizontal = dev.rivo.relay.ui.theme.RivoSpacing.Page)

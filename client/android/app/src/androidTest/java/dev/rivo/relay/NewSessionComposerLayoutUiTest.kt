@@ -44,7 +44,7 @@ class NewSessionComposerLayoutUiTest {
     private var density = 1f
     private val draftText = "第一行内容\n第二行内容\n第三行内容\n第四行内容\n第五行内容\n第六行内容"
 
-    private fun fixture(fontScale: Float = 1f, viewportHeight: State<Int>? = null) {
+    private fun fixture(fontScale: Float = 1f, viewportHeight: State<Int>? = null, initialText: String = draftText) {
         // Match MainActivity: resize for IME instead of letting the test Activity pan.
         compose.activityRule.scenario.onActivity { activity ->
             activity.enableEdgeToEdge()
@@ -58,7 +58,7 @@ class NewSessionComposerLayoutUiTest {
             output.toByteArray()
         }
         bitmap.recycle()
-        runBlocking { store.saveDraft("pending:layout", ConversationDraft(draftText,
+        runBlocking { store.saveDraft("pending:layout", ConversationDraft(initialText,
             images = listOf(StoredDraftImage("fixture", bytes)))) }
         compose.setContent {
             val baseDensity = LocalDensity.current
@@ -85,7 +85,7 @@ class NewSessionComposerLayoutUiTest {
         }
         compose.waitUntil(10_000) {
             compose.onAllNodesWithTag("message_input").fetchSemanticsNodes().any {
-                it.config[SemanticsProperties.EditableText].text == draftText
+                it.config[SemanticsProperties.EditableText].text == initialText
             }
         }
         compose.waitForIdle()
@@ -153,6 +153,39 @@ class NewSessionComposerLayoutUiTest {
     @Test fun attachmentAndMultilineDraftKeepControlsWhenViewportShrinks() = compressedViewport(1f)
 
     @Test fun largeFontKeepsControlsAndScrollableSettings() = compressedViewport(1.3f)
+
+    @Test fun tappingHintShowsKeyboardAndReopensItWithFocusRetained() {
+        fixture(initialText = "")
+        verifyKeyboard("message_input")
+    }
+
+    @Test fun tappingSearchShowsKeyboardAndReopensItWithFocusRetained() {
+        compose.setContent {
+            RivoTheme { dev.rivo.relay.ui.chat.ThemedTextContextMenu {
+                Surface(Modifier.fillMaxSize().systemBarsPadding()) {
+                    dev.rivo.relay.ui.sessions.SessionsScreen("项目", emptyList(), false, true, {}, {}, {}, {})
+                }
+            } }
+        }
+        verifyKeyboard("search_sessions")
+    }
+
+    private fun verifyKeyboard(tag: String) {
+        val input = compose.onNodeWithTag(tag)
+        val decor = compose.activity.window.decorView
+        val ime = WindowInsetsCompat.Type.ime()
+        fun keyboardHeight() = ViewCompat.getRootWindowInsets(decor)?.getInsets(ime)?.bottom ?: 0
+        fun tapAndWait() {
+            input.performTouchInput { advanceEventTime(1000); click() }
+            input.assertIsFocused()
+            compose.waitUntil(10_000) { keyboardHeight() > 300 }
+        }
+        tapAndWait()
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+        compose.waitUntil(5000) { keyboardHeight() == 0 }
+        input.assertIsFocused()
+        tapAndWait()
+    }
 
     @Test fun focusedKeyboardExpandsToFiveLinesAndHidingItRestoresTwo() {
         fixture()
