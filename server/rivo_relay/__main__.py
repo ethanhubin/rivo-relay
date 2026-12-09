@@ -28,6 +28,8 @@ def parser():
         sub = commands.add_parser(name, parents=[common])
         if name == "serve":
             sub.add_argument("--host", default="127.0.0.1")
+            sub.add_argument("--lan-discovery", action=argparse.BooleanOptionalAction, default=None,
+                             help="Advertise local HTTPS (default: enabled for VPS-configured nodes)")
             sub.add_argument("--port", type=int, default=8765)
             sub.add_argument("--url", default="http://10.0.2.2:8765")
             sub.add_argument("--cert", type=Path)
@@ -80,7 +82,10 @@ def main(argv=None):
     try:
         config.prepare()
         if args.command == "serve":
-            serve(config, args.native_socket)
+            lan_discovery = args.lan_discovery
+            if lan_discovery is None:
+                lan_discovery = (config.workspace / "gateway-client.json").is_file()
+            serve(config, args.native_socket, lan_discovery=lan_discovery)
             return 0
         db = Database(config.database_path)
         pairing = PairingStore(db)
@@ -122,7 +127,7 @@ def main(argv=None):
         return 1
 
 
-def serve(config: Config, native_socket: Path | None):
+def serve(config: Config, native_socket: Path | None, *, lan_discovery: bool = False):
     from .api import Handler
     from .app import RelayApp
     from .codex import CodexService
@@ -146,6 +151,7 @@ def serve(config: Config, native_socket: Path | None):
         app = RelayApp(config, native, bus)
         server = None
         admin = None
+        lan = None
         try:
             try:
                 native.start()
@@ -160,6 +166,14 @@ def serve(config: Config, native_socket: Path | None):
                 tls.minimum_version = ssl.TLSVersion.TLSv1_2
                 tls.load_cert_chain(config.cert, config.key)
             server = BoundedHTTPServer((config.host, config.port), Handler, app=app, tls_context=tls)
+            if lan_discovery:
+                try:
+                    from .lan import LanListener
+                    lan = LanListener(app, Handler)
+                    app.lan_certificate_pin = lan.pin
+                except (ImportError, OSError, ValueError) as error:
+                    from .observability import event
+                    event('lan_listener_unavailable', reason=type(error).__name__)
             if config.dsh_admin_socket:
                 from .dsh.admin import serve_local_admin
                 admin = serve_local_admin(app, config.dsh_admin_socket)
@@ -175,6 +189,8 @@ def serve(config: Config, native_socket: Path | None):
             finally:
                 if server:
                     server.server_close()
+                if lan:
+                    lan.close()
                 app.close()
             print(json.dumps({"time": datetime.datetime.now(datetime.timezone.utc).isoformat(), "event": "service_stopped", "pid": os.getpid()}), flush=True)
 

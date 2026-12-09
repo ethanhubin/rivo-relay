@@ -20,6 +20,7 @@ import dev.rivo.relay.ui.todos.TodoReminderScheduler
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class NodeRuntime(connection: NodeConnection, private val scope: CoroutineScope, vault: CredentialStore, context: Context,
     val conversations: ConversationStore,
     requestNotificationPermission: () -> Unit, private val failure: (Throwable) -> Unit) {
@@ -31,7 +32,11 @@ class NodeRuntime(connection: NodeConnection, private val scope: CoroutineScope,
     }
     var capabilities by mutableStateOf(RuntimeCapabilities.Pending)
         private set
-    val api = connection.api()
+    private val lan = connection.takeIf { it.routes?.mode == ConnectionMode.AUTO && it.nodeId.isNotBlank() }?.let {
+        val key = "lan-pin:${it.nodeId}"
+        LanNode(it.nodeId, vault.read(key)) { pin -> runCatching { vault.save(key, pin) } }
+    }
+    val api = connection.api(lan = lan)
     init { scope.launch { api.runtimeCapabilities.collect { capabilities = it } } }
     private var transportNetwork = defaultNetwork(context)
     private val sync = NodeSessionSync(api, scope)
@@ -143,6 +148,29 @@ class NodeRuntime(connection: NodeConnection, private val scope: CoroutineScope,
             if (next != null) recovery.networkAvailable() else api.resetTransport()
         }
     }.stateIn(scope, SharingStarted.Eagerly, transportNetwork)
+    init {
+        lan?.let { local ->
+            scope.launch {
+                network.flatMapLatest { observeLanNode(context, local.serviceName) }.collect(local::discovered)
+            }
+            scope.launch {
+                local.candidate.collectLatest { address ->
+                    if (address == null && local.usingLan.value != true) return@collectLatest
+                    try {
+                        api.call("/v1/node", reconnectProbe = true)
+                        if (recovery.state.value == RecoveryState.DISCONNECTED) recovery.foreground()
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: java.io.IOException) {
+                        recovery.failed(error)
+                    }
+                }
+            }
+            scope.launch {
+                local.usingLan.filterNotNull().distinctUntilChanged().drop(1).collect { api.reconnectEventStream() }
+            }
+        }
+    }
     fun persistDraft(threadId: String, draft: ConversationDraft) {
         conversations.enqueueDraft(threadId, draft) { error ->
             scope.launch { failure(IllegalArgumentException(error.message ?: "无法保存手机草稿，请检查可用空间")) }

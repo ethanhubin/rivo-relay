@@ -8,6 +8,7 @@ import okhttp3.mockwebserver.SocketPolicy
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.IOException
+import java.net.InetAddress
 import java.net.URLEncoder
 
 class NodeTransportTest {
@@ -16,7 +17,7 @@ class NodeTransportTest {
         val probe = OkHttpClient.Builder().retryOnConnectionFailure(false).build()
         return probe.newBuilder().apply { observer?.let { addInterceptor(it) } }.addInterceptor(NodeRouteInterceptor(base, routes, probe)).build()
     }
-    @Test fun selfSignedGatewayRequiresExactPin() {
+    private fun testTls(): Pair<javax.net.ssl.SSLContext, String> {
         val store = java.security.KeyStore.getInstance("PKCS12").apply {
             load(NodeTransportTest::class.java.getResourceAsStream("/gateway-test.p12"), "test-only".toCharArray())
         }
@@ -24,6 +25,11 @@ class NodeTransportTest {
         val tls = javax.net.ssl.SSLContext.getInstance("TLS").apply { init(manager.keyManagers, null, null) }
         val certificate = store.getCertificate(store.aliases().nextElement())
         val pin = java.security.MessageDigest.getInstance("SHA-256").digest(certificate.encoded).joinToString("") { "%02x".format(it) }
+        return tls to pin
+    }
+
+    @Test fun selfSignedGatewayRequiresExactPin() {
+        val (tls, pin) = testTls()
         MockWebServer().use { gateway ->
             gateway.useHttps(tls.socketFactory, false)
             gateway.enqueue(MockResponse().setBody("trusted"))
@@ -34,6 +40,26 @@ class NodeTransportTest {
                 OkHttpClient.Builder().gatewayTrust(routes.copy(pin = "0".repeat(64))).build()
                     .newCall(Request.Builder().url(gateway.url("/health")).build()).execute()
             }
+        }
+    }
+    @Test fun discoveredHostReceivesBearerOnlyAfterItsExactCertificateIsVerified() {
+        val (tls, pin) = testTls()
+        MockWebServer().use { listener ->
+            listener.useHttps(tls.socketFactory, false)
+            listener.enqueue(MockResponse().setBody("trusted"))
+            val node = LanNode("paired-node", "0".repeat(64)) {}
+            val address = LanAddress(listener.port, listOf(InetAddress.getByName(listener.hostName)))
+            node.discovered(address)
+            val request = Request.Builder().url(node.url(address) + "/v1/node")
+                .header("Authorization", "Bearer test-token").build()
+            val routes = NodeRoutes(relay = "https://gateway.example/relay/" + "a".repeat(32), pin = pin)
+            fun client() = OkHttpClient.Builder().dns(node.dns(Dns.SYSTEM)).gatewayTrust(routes, node)
+                .apply { node.noProxyForLan(this) }.build()
+            assertThrows(IOException::class.java) { client().newCall(request).execute() }
+            assertEquals(0, listener.requestCount)
+            node.acceptPin(pin)
+            client().newCall(request).execute().use { assertEquals("trusted", it.body!!.string()) }
+            assertEquals("Bearer test-token", listener.takeRequest().getHeader("Authorization"))
         }
     }
     @Test fun versionTwoQrRetainsBothRoutesAndPin() {
