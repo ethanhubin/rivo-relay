@@ -19,7 +19,7 @@ internal fun nodeRuntimeIdentity(info: JSONObject): String? {
 }
 
 class NodeConnection(val base: String, val name: String, val nodeId: String, val deviceId: String, private val token: String, val storageBase: String = base, val routes: NodeRoutes? = null, val runtime: String = "") {
-    fun api(dns: okhttp3.Dns = dev.rivo.relay.data.TailnetDns()) = RelayApi(base, token, dns, routes, nodeId)
+    fun api(dns: okhttp3.Dns = dev.rivo.relay.data.TailnetDns(), lan: LanNode? = null) = RelayApi(base, token, dns, routes, nodeId, lan)
     fun withNodeInfo(info: JSONObject): NodeConnection {
         // A display-name refresh must never migrate credentials or local storage.
         if (info.optString("id") != nodeId) return this

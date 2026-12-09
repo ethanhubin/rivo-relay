@@ -1,5 +1,6 @@
 package dev.rivo.relay.data
 
+import dev.rivo.relay.connection.LanNode
 import dev.rivo.relay.connection.NodeRoutes
 import dev.rivo.relay.connection.NodeRouteInterceptor
 import dev.rivo.relay.connection.gatewayTrust
@@ -30,7 +31,7 @@ const val JSON_READ_TIMEOUT_MILLIS = 120_000L
 const val JSON_READ_IDLE_TIMEOUT_MILLIS = 30_000L
 
 /** Adapted from QiGuang HttpTransport: cancellable JSON and SSE, with Rivo envelopes and no write retry. */
-class RelayApi(private val base: String, private val token: String = "", private val dns: Dns = TailnetDns(), private val routes: NodeRoutes? = null, private val nodeId: String = "") {
+class RelayApi(private val base: String, private val token: String = "", private val dns: Dns = TailnetDns(), private val routes: NodeRoutes? = null, private val nodeId: String = "", private val lan: LanNode? = null) {
     private val runtimeCapabilitiesMutable = kotlinx.coroutines.flow.MutableStateFlow(RuntimeCapabilities.Pending)
     val runtimeCapabilities: kotlinx.coroutines.flow.StateFlow<RuntimeCapabilities> = runtimeCapabilitiesMutable
     private val compatibilityMutex = kotlinx.coroutines.sync.Mutex()
@@ -48,9 +49,12 @@ class RelayApi(private val base: String, private val token: String = "", private
         !compatibilityRead || compatibility == null -> "兼容性未知；保留现有连接，更新安装需重新检查"
         else -> "基础兼容（API v${compatibility?.selected()}）"
     }
-    @Synchronized private fun acceptNode(info: JSONObject) {
+    @Synchronized private fun acceptNode(info: JSONObject, endpoint: HttpUrl) {
         if (nodeId.isNotBlank() && info.optString("id") != nodeId)
             throw ApiException(409, "node_identity_mismatch", "节点身份不匹配")
+        if (token.isNotBlank() && nodeId.isNotBlank() && endpoint.isHttps && lan != null && endpoint.host != lan.host) {
+            lan.acceptPin(info.optString("lanCertificatePin"))
+        }
         val fingerprint = "${info.optJSONObject("compatibility")}:${info.opt("releaseCode")}"
         if (nodeContractFingerprint != null && nodeContractFingerprint != fingerprint) capabilityEpochMutable.value++
         nodeContractFingerprint = fingerprint
@@ -116,9 +120,10 @@ class RelayApi(private val base: String, private val token: String = "", private
     suspend fun speechFinish(id: String, cancel: Boolean = false): JSONObject = gatewaySpeech?.finish(id, cancel)
         ?: call("/v1/speech/streams/${encoded(id)}/${if (cancel) "cancel" else "finish"}", "POST")
     suspend fun speechChunk(id: String, pcm: ByteArray): JSONObject = gatewaySpeech?.chunk(id, pcm) ?: nodeSpeechChunk(id, pcm)
-    private val connectionObserver = dev.rivo.relay.connection.ConnectionStatusObserver(routes, base)
+    private val connectionObserver = dev.rivo.relay.connection.ConnectionStatusObserver(routes, base, lan?.host)
     val connectionStatus = connectionObserver.status
-    private val latencyProbe = dev.rivo.relay.connection.NetworkLatencyProbe(dns)
+    private val transportDns = lan?.dns(dns) ?: dns
+    private val latencyProbe = dev.rivo.relay.connection.NetworkLatencyProbe(transportDns)
     suspend fun networkLatency(endpoint: String): Long = latencyProbe.measure(endpoint)
     @Volatile var recovery: ConnectionRecovery? = null
     internal val sentImages = SentImageCache()
@@ -130,12 +135,12 @@ class RelayApi(private val base: String, private val token: String = "", private
     })
     private val routing by lazy {
         routes?.let { config ->
-            val probe = OkHttpClient.Builder().dns(dns).retryOnConnectionFailure(false).followRedirects(false).followSslRedirects(false)
-                .gatewayTrust(config).build()
-            NodeRouteInterceptor(base, config, probe, token, nodeId)
+            val probe = OkHttpClient.Builder().dns(transportDns).retryOnConnectionFailure(false).followRedirects(false).followSslRedirects(false)
+                .gatewayTrust(config, lan).apply { lan?.noProxyForLan(this) }.build()
+            NodeRouteInterceptor(base, config, probe, token, nodeId, lan)
         }
     }
-    private fun newClient() = OkHttpClient.Builder().dns(dns).retryOnConnectionFailure(false).followRedirects(false).followSslRedirects(false)
+    private fun newClient() = OkHttpClient.Builder().dns(transportDns).retryOnConnectionFailure(false).followRedirects(false).followSslRedirects(false)
         .connectTimeout(10, TimeUnit.SECONDS).readTimeout(90, TimeUnit.SECONDS).callTimeout(100, TimeUnit.SECONDS)
         .addInterceptor { chain ->
             val probe = chain.request().tag(ReconnectProbe::class.java) != null
@@ -147,7 +152,11 @@ class RelayApi(private val base: String, private val token: String = "", private
             }
         }
         .addInterceptor(connectionObserver)
-        .apply { routes?.let { gatewayTrust(it) }; routing?.let { addInterceptor(it) } }.build()
+        .apply {
+            routes?.let { gatewayTrust(it, lan) }
+            lan?.noProxyForLan(this)
+            routing?.let { addInterceptor(it) }
+        }.build()
     private val transportLock = Any()
     private val reads = mutableSetOf<Call>()
     @Volatile private var client = newClient()
@@ -180,6 +189,10 @@ class RelayApi(private val base: String, private val token: String = "", private
     private fun eventClient() = reader.newBuilder().dispatcher(Dispatcher())
         .readTimeout(45, TimeUnit.SECONDS).callTimeout(0, TimeUnit.MILLISECONDS).build()
     private var eventReader = eventClient()
+    fun reconnectEventStream() {
+        val streams = synchronized(transportLock) { reads.filter { it.request().url.encodedPath.endsWith("/v1/events") } }
+        streams.forEach { it.cancel() }
+    }
     private fun forgetRead(call: Call) { synchronized(transportLock) { reads.remove(call) } }
     /** A lost route can leave HTTP/2 sockets alive but unusable. Never replay or cancel writes here. */
     suspend fun resetTransport() = withContext(Dispatchers.IO) {
@@ -227,7 +240,7 @@ class RelayApi(private val base: String, private val token: String = "", private
                             val error = json.optJSONObject("error")
                             throw ApiException(response.code, error?.string("code").orEmpty(), error?.string("message")?.ifBlank { "节点请求失败（${response.code}）" } ?: "节点请求失败（${response.code}）")
                         }
-                        if (path == "/v1/node") acceptNode(json)
+                        if (path == "/v1/node") acceptNode(json, response.request.url)
                         if (compatibility?.supports("session.goals") == false && json.has("goalSupported"))
                             json.put("goalSupported", false)
                         if (continuation.isActive) continuation.resume(json)

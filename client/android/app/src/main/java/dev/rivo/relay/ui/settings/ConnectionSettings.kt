@@ -123,8 +123,12 @@ fun ConnectionSettings(connection: NodeConnection, api: RelayApi?, setMode: (Con
                 status.httpCode in 200..299 -> null
                 else -> "请求返回 HTTP ${status.httpCode}"
             }
-            val routeLabel = if (status.endpoint.isBlank()) null
-                else if (routes != null && status.endpoint == routes.relay) "VPS 中转" else "Tailscale 直连"
+            val routeLabel = when {
+                status.endpoint.isBlank() -> null
+                status.local -> "局域网直连"
+                status.endpoint == routes?.relay -> "VPS 中转"
+                else -> "Tailscale 直连"
+            }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 val indicator = if (api == null) RecoveryState.DISCONNECTED else if (checking) RecoveryState.CONNECTING

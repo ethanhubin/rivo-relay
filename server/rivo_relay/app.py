@@ -51,6 +51,7 @@ class RelayApp:
         if hasattr(codex, 'configure_attachments'):
             codex.configure_attachments(config.workspace / 'dsh-uploads')
         self.pairing = PairingStore(self.db)
+        self.lan_certificate_pin = None
         self.submissions = SubmissionStore(self.db)
         self.todos = TodoStore(self.db)
         self.todo_completion = TodoCompletion(self.db, self.todos, self.events)
@@ -91,6 +92,7 @@ class RelayApp:
         native = self.backend.status()
         capabilities = self.backend_capabilities(connected=bool(native.get('connected')))
         return {"id": self.config.node_id, "name": self.node_name.get(),
+                **({"lanCertificatePin": self.lan_certificate_pin} if self.lan_certificate_pin else {}),
                 "releaseCode": int(os.environ.get("RIVO_RELEASE_CODE", "0")),
                 "connected": bool(native.get("connected")), "compatibility": declaration(capabilities),
                 "capabilities": {**native.get("capabilities", {}), "runtime": self.config.runtime, **self.media_capabilities(capabilities),

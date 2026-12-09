@@ -1,7 +1,7 @@
 """Bounded HTTP worker pool adapted from QiGuang qiguang_http_server.py.
 
 Retains the connection ownership/timeout pattern. Internal gateway transports
-and upstream tracking are removed; Relay has one TCP listener.
+and upstream tracking are removed.
 """
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ class BoundedHTTPServer(HTTPServer):
     request_queue_size = 32
 
     def __init__(self, address, handler, *, app, max_workers: int = 16, max_streams: int = 4,
-                 tls_context: ssl.SSLContext | None = None):
+                 tls_context: ssl.SSLContext | None = None, close_events: bool = True):
         if not 0 < max_streams < max_workers:
             raise ValueError("SSE limit must reserve ordinary HTTP workers")
         self.app = app
@@ -29,6 +29,7 @@ class BoundedHTTPServer(HTTPServer):
         self._active: set[socket.socket] = set()
         self._active_lock = threading.Lock()
         self._tls_context = tls_context
+        self._close_events = close_events
         super().__init__(address, handler)
 
     def process_request(self, request, client_address):
@@ -76,7 +77,8 @@ class BoundedHTTPServer(HTTPServer):
 
     def server_close(self):
         self._closing.set()
-        self.app.events.close()
+        if self._close_events:
+            self.app.events.close()
         with self._active_lock:
             active = list(self._active)
         for request in active:

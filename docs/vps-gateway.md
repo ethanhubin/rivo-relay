@@ -1,6 +1,6 @@
-# VPS 中转与 Tailscale 双通道
+# VPS 中转与节点直连
 
-同一个桌面 Relay 可以同时接受 Tailscale 直连和 VPS 中转。Android 按节点 ID 保存一个节点，路径切换保留连接令牌、设备 ID、草稿和缓存。旧版 v1 二维码及原直连启动命令保持支持。
+同一个桌面 Relay 可以通过普通局域网、Tailscale 和 VPS 连接。Android 按节点 ID 保存一个节点，路径切换保留连接令牌、设备 ID、草稿和缓存。旧版 v1 二维码及原直连启动命令保持支持。
 
 完整的新机器安装、后台启动和验收步骤见[跨平台节点部署指南](node-deployment.md)。
 
@@ -16,11 +16,11 @@ cd Rivo-Relay
 
 首次只需粘贴一条 `rivo2.…` 节点接入凭证，已包含 VPS IP、端口、独立节点密钥和证书指纹，不再分别填写 IP 与密钥。脚本建立虚拟环境并安装依赖，保存配置、启动 Relay、连接 VPS，生成 `workspace/local-node/artifacts/pairing.png`。终端支持时同时显示二维码。手机使用支持 v2 配对的开发版 App 扫描；二维码有效期为 5 分钟，只能兑换一次。
 
-脚本会复用已有 Tailscale Serve HTTPS 映射，不自动修改 Tailscale 配置。没有映射时仍可仅通过 VPS 连接。已有明确入口可用 `--direct-url http://100.124.150.1:18767` 或目标节点 HTTPS 地址指定。监听本地端口默认 18765；与已有服务共享 workspace 时校验健康接口的节点 ID 后自动接入，不再启动第二个 Relay。
+脚本会复用已有 Tailscale Serve HTTPS 映射，不自动修改 Tailscale 配置。没有映射时可通过 VPS 配对。已有明确入口可用 `--direct-url http://100.124.150.1:18767` 或目标节点 HTTPS 地址指定。监听本地端口默认 18765；与已有服务共享 workspace 时校验健康接口的节点 ID 后自动接入，不再启动第二个 Relay。
 
 - `--mode direct`：仅直连，需要可用直连地址。
-- `--mode relay`：仅 VPS。
-- `--mode auto`：两条路径同时提供（默认）。
+- `--mode relay`：配对码只保存 VPS 地址。
+- `--mode auto`：配对码保存可用的 Tailscale 地址和 VPS 地址（默认）。
 - `--configure`：重新粘贴节点接入凭证。
 - `--workspace PATH --local-port PORT`：其他 workspace / 本地端口。
 - `--pair-only`：为已运行节点生成新二维码，不建立第二条控制连接。
@@ -35,7 +35,7 @@ cd Rivo-Relay
 
 ## 手机配对二合一码
 
-扫描一次即可保存同一节点的直连与 VPS 中转地址。App 在自动模式下选择可用路径。
+扫描一次即可保存同一节点的 VPS 中转地址和已配置的 Tailscale 地址。App 在自动模式下选择可用路径。
 
 1. 用浏览器打开系统信任的 VPS HTTPS APK 直链并安装。日常部署使用统一更新中心的已发布 APK；公开入口见[受信任的 HTTPS 配置](#公开受信任的-ip-https-入口)。
 2. 节点与 VPS 连接就绪后，使用原节点的 workspace、端口和运行时配置生成配对码。已运行节点使用 [Windows 发码命令](node-deployment.md#windows-发码)或 [macOS 与 Linux 发码命令](node-deployment.md#macos-与-linux-发码)。交付前检查 `artifacts/pairing.json` 的 v2 链接中 `direct`、`relay` 和 `pin` 均有值，再交付同目录下的 `pairing.png`。码有效期为 5 分钟，只能兑换一次。
@@ -75,7 +75,9 @@ systemctl restart rivo-gateway
 
 ## Android 行为
 
-设置 → 节点连接提供自动、仅直连、仅 VPS。自动模式首先尝试直连，并持久保存最近成功路径；两条路径都不可用时显示错误。直连探测总超时 1.8 秒，单一路径/VPS 探测为 6 秒；短期复用探测结果，避免每次请求增加探测开销。
+设置 → 连接设置提供「自动选择」「仅 Tailscale 直连」和「仅 VPS 中转」。升级 App 和桌面节点后，自动模式使用 mDNS 发现同一 IPv4 局域网内的已配对节点。App 优先用局域网 HTTPS，失败时使用 VPS，VPS 不可用时还可以尝试已配置的 Tailscale 入口。连接设置会显示所用路径。旧节点沿用原有选路。
+
+App 首次通过已有的可信 HTTPS 连接读取并保存局域网证书指纹。之后在同一局域网可直接连接，包括 VPS 暂时无法访问时。手机与节点之间需允许 UDP 5353 的 mDNS 多播。桌面防火墙需允许当前局域网访问 Relay 进程的 HTTPS 监听端口，该端口由系统分配。有 VPS 配置的桌面节点默认启用。使用 `rivo-relay serve` 时可用 `--lan-discovery` 启用，或用 `--no-lan-discovery` 关闭。
 
 v2 二维码包含节点 ID、两条访问地址、网关证书 SHA-256 指纹及一次性配对码。二维码不包含桌面接入密钥。已配对手机重新扫描同节点 v2 码时，通过绑定配对码、节点身份及访问地址的双向 HMAC 校验，服务端在同一事务里复用未撤销的连接令牌和设备 ID；旧 Bearer 不发送到新扫码地址；旧授权已撤销时创建新授权。
 

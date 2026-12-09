@@ -18,7 +18,7 @@ Relay 通过 HTTP 连接选定节点上的原生运行时，沿用该运行时�
 | --- | --- | --- |
 | `GET /health` | 无 | 返回 `status: "ok"`、稳定节点 ID `nodeId`、运行版本码 `releaseCode`（未设置时为 `0`）和原生连接状态 `nativeConnected`；`status` 仅说明 HTTP 活着，不代表原生已连通 |
 | `POST /v1/pair` | `{code, deviceName}` | `{token, deviceId, node:{id,name}}` |
-| `GET /v1/node` | Bearer | `{id,name,connected,capabilities,runtime,compatibility}` |
+| `GET /v1/node` | Bearer | `{id,name,connected,capabilities,runtime,compatibility,lanCertificatePin?}` |
 | `GET /v1/projects` | Bearer | `{projects:[{id,name,path,roots}]}`；包含无会话项目 |
 | `POST /v1/projects` | `{submissionId,path,folderName?}`，path 是节点绝对路径 | 提交记录；接受时 receipt 含 `projectId` |
 | `GET /v1/project-directories?path=…` | path 可省略，起点为原生节点当前目录 | `{path,parentPath,entries}`；条目结构同 `/v1/directories` |
@@ -29,6 +29,8 @@ Relay 通过 HTTP 连接选定节点上的原生运行时，沿用该运行时�
 | `POST /v1/usage/reset` | `{submissionId,creditId?}` | 提交记录；消费指定的已有重置机会 |
 | `POST /v1/usage/reset/reconcile` | `{submissionId}` | 核对原操作；仅结果未知时以原账户绑定、原幂等键恢复兑换 |
 | `GET /v1/threads?projectId=…&archived=false` | 必填 projectId；archived 仅接受 `true` / `false`，默认 false | `{threads:[{id,name,preview,status,updatedAt,cwd,projectId,pinned}]}` |
+
+`lanCertificatePin` 是节点局域网 HTTPS 证书 DER 编码的 SHA-256 十六进制摘要。App 通过已有可信 HTTPS 连接读取此字段，再验证 mDNS 发现的局域网地址。
 
 配对码只由电脑本地 `pair` CLI 生成，没有远程生成码路由。默认 5 分钟且只兑换一次；大小写和分组连字符可归一化，过期/已消费/无效码均返回 401，限流返回 429。节点连接 token 与 OpenAI/Codex 登录 token 不同。
 
