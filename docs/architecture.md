@@ -113,6 +113,8 @@ Desktop bridge 共享 Desktop 已初始化的 `AppServerConnection`，不是启�
 
 `NativeJournal.read_scope` 为一次读取固定实际后端与 generation；`NativeHistoryAdapter.read_scope` 在该请求内共享已经校验的 head/page，使收敛检查和响应可以使用同一次官方分页读取。作用域结束即丢弃，不是跨请求的历史响应缓存。
 
+独立会话 writer 仍提供主机身份与实时执行状态。完整历史分页由同一主机的查询连接处理。历史响应超出传输上限时，读取返回错误，会话 writer 继续执行。
+
 日志检查缓存按实际连接 generation 和 thread ID 隔离，最多保存 128 项。文件 fingerprint 包含 device、inode、size、mtime、ctime；身份完全未变时复用生命周期解析结果，但重新核验 writer lock。未压缩文件追加时，从完整记录边界增量 JSON 解码，同时重新计算整个旧前缀的摘要，检测同 inode 中段被改写后再追加的情况。因此优化的是重复 JSON 解码，旧前缀字节校验仍为 O(n)，不能描述为只读新增字节。截断、替换、模式变化、压缩文件变化或前缀不符回到完整检查；未完成的尾记录属于写入中状态，不能据此启动修复。
 
 日志与官方投影不一致时，收敛层判断是否可重建。修复使用已核实的原生主机和 Codex 二进制，在独立临时 home 中运行官方投影重建；持有真实 writer lock，核验原文摘要和历史段身份，在发布前再次检查锁文件身份及源数据未变。活动 Desktop/CLI writer 不会为普通历史读取而被释放；无法核验时保留 unavailable/converging 状态，而不是声称历史已经修好。

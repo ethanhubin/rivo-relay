@@ -21,9 +21,12 @@ import time
 import uuid
 import weakref
 
-from .connection import CodexError, NativeConnection
+from .connection import CodexError, NativeConnection, NativeMessageTooLarge
 from .writers import WriterProcesses
 from ..read_budget import read_lock
+
+
+MAX_STDIO_MESSAGE_CHARS = 64 * 1024 * 1024
 
 
 class _ProcessSocket:
@@ -85,14 +88,13 @@ class _ProcessSocket:
             raise errors[0]
 
     def __iter__(self):
-        limit = 32 * 1024 * 1024
         try:
             while True:
-                line = self.process.stdout.readline(limit + 1)
+                line = self.process.stdout.readline(MAX_STDIO_MESSAGE_CHARS + 1)
                 if not line:
                     return
-                if len(line) > limit:
-                    raise ValueError('native message exceeds limit')
+                if len(line) > MAX_STDIO_MESSAGE_CHARS:
+                    raise NativeMessageTooLarge('native message exceeds limit')
                 yield line
         finally:
             self.process.stdout.close()
@@ -154,6 +156,7 @@ class OwnedWriter(NativeConnection):
         self.socket_path = None
         self.process = None
         self._identity = None
+        self._history_request = None
         from .host_commands import NativeProcessCommands
         self._commands = NativeProcessCommands(self)
 
@@ -230,6 +233,10 @@ class OwnedWriter(NativeConnection):
         return self._commands.run(params, timeout)
 
     def request(self, method, params=None, *, timeout=None):
+        if method == 'thread/turns/list' and self._history_request is not None:
+            # History callers can pin this writer for identity and live state.
+            # The full page is still read on the separate metadata transport.
+            return self._history_request(params, timeout=timeout)
         if os.name == 'nt' and method == 'command/exec' and (params or {}).get('command', [])[:1] == ['python3']:
             # Internal helpers use the interpreter that hosts this local Relay,
             # never a Windows Store alias or a different machine's Python path.
@@ -376,6 +383,14 @@ class SessionWriters:
         with self._lock:
             return self._writers.get(thread_id, self.metadata)
 
+    def _request_history(self, params, *, timeout=None):
+        self._ensure_metadata()
+        generation = self.metadata.generation
+        result = self.metadata.request('thread/turns/list', params, timeout=timeout)
+        if generation != self.metadata.generation:
+            raise CodexError('原生运行时已更换，请重新读取历史', code='history_changed', http_status=409)
+        return result
+
     def owns(self, thread_id):
         with self._lock:
             return thread_id in self._writers
@@ -420,6 +435,7 @@ class SessionWriters:
             raise CodexError('所选运行时的 CODEX_HOME 不一致', code='native_host_unverified')
         writer = self.factory(descriptor, lambda event: None)
         writer.on_event = lambda event: self._event(writer, event)
+        writer._history_request = self._request_history
         with self._lock:
             closed = self._closed
             if not closed:
@@ -471,6 +487,8 @@ class SessionWriters:
         if self._closed:
             raise CodexError('会话连接池已关闭')
         params = params or {}
+        if method == 'thread/turns/list':
+            return self._request_history(params, timeout=timeout)
         tid = params.get('threadId') or params.get('conversationId')
         with self._thread_lock(tid) if tid else nullcontext():
             with self._lock:
@@ -481,7 +499,7 @@ class SessionWriters:
             if creating:
                 writer = self._new_writer()
             backend = writer or self.metadata
-            metadata_reads = {'server/diagnostics', 'thread/list', 'thread/read', 'thread/turns/list',
+            metadata_reads = {'server/diagnostics', 'thread/list', 'thread/read',
                 'thread/goal/get', 'thread/loaded/list', 'project/list', 'project/read', 'model/list', 'account/read', 'account/rateLimits/read',
                 'config/read', 'fs/readDirectory', 'fs/readFile', 'fs/getMetadata'}
             auxiliary = backend is self.metadata and method not in metadata_reads

@@ -22,6 +22,10 @@ from ..read_budget import checkpoint, read_reply
 MAX_NATIVE_MESSAGE_BYTES = 128 * 1024 * 1024
 
 
+class NativeMessageTooLarge(ValueError):
+    """The native transport rejected an oversized message."""
+
+
 class CodexError(RuntimeError):
     def __init__(self, message, *, code="native_unavailable", http_status=503,
                  request_sent=False, native_code=None):
@@ -215,8 +219,8 @@ class NativeConnection:
                 elif "method" in message:
                     self._receive_event({**message, "connectionId": generation})
         except Exception as error:
-            oversized = any(getattr(getattr(error, field, None), 'code', None) == 1009
-                            for field in ('sent', 'rcvd'))
+            oversized = isinstance(error, NativeMessageTooLarge) or any(
+                getattr(getattr(error, field, None), 'code', None) == 1009 for field in ('sent', 'rcvd'))
         finally:
             with self._lock:
                 self._readers.discard(threading.current_thread())
