@@ -7,10 +7,52 @@ import signal
 import subprocess
 import sys
 from unittest.mock import patch
-from rivo_relay.codex.connection import CodexError
-from rivo_relay.codex.owned_writer import SessionWriters
+from rivo_relay.codex.connection import CodexError, NativeConnection
+from rivo_relay.codex.history import NativeHistoryAdapter
+from rivo_relay.codex.owned_writer import OwnedWriter, SessionWriters
 from rivo_relay.codex.runtime import RuntimeConnection
 from rivo_relay.codex.sessions import CodexService
+
+
+class HistoryIsolationTests(unittest.TestCase):
+    def test_failed_history_read_keeps_the_running_writer_connected(self):
+        metadata = Backend()
+        pool = SessionWriters(metadata)
+        self.addCleanup(pool.close)
+        descriptor = {'executable': '/fixture/codex', 'codexHome': '/fixture'}
+        thread = {'threadId': 'a'}
+        disconnected = CodexError('oversized history', code='native_response_too_large')
+
+        def fail_history(method, params, **kwargs):
+            self.assertEqual('thread/turns/list', method)
+            self.assertEqual('a', params['threadId'])
+            metadata.close()
+            raise disconnected
+
+        with patch('rivo_relay.codex.host_probe.local_native_host_info', return_value=descriptor), \
+             patch.object(OwnedWriter, 'start'), \
+             patch.object(OwnedWriter, 'status', return_value={'connected': True}), \
+             patch.object(NativeConnection, 'request', autospec=True) as writer_request:
+            writer_request.side_effect = [
+                {'thread': {'id': 'a'}}, {'turn': {'id': 'turn', 'status': 'inProgress'}}, {},
+            ]
+            pool.request('thread/resume', thread)
+            writer = pool.history_host_connection('a')
+            pool.request('turn/start', {**thread, 'input': []})
+
+            pool.request('thread/turns/list', thread)
+            self.assertEqual(('thread/turns/list', thread), metadata.calls[-1])
+            with patch.object(metadata, 'request', side_effect=fail_history):
+                with self.assertRaises(CodexError) as caught:
+                    NativeHistoryAdapter().read_page(writer, 'a', limit=8)
+
+            self.assertIs(caught.exception, disconnected)
+            self.assertIs(pool.history_host_connection('a'), writer)
+            self.assertFalse(writer._closed)
+            pool.request('turn/interrupt', {**thread, 'turnId': 'turn'})
+            self.assertEqual(['thread/resume', 'turn/start', 'turn/interrupt'],
+                             [call.args[1] for call in writer_request.call_args_list])
+            self.assertTrue(all(call.args[0] is writer for call in writer_request.call_args_list))
 
 
 class OwnedRoutingTests(unittest.TestCase):

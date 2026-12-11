@@ -1,11 +1,15 @@
 import json
+import io
+import queue
 import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 from websockets.sync.server import unix_serve
 from rivo_relay.codex.connection import NativeConnection, CodexError
+from rivo_relay.codex.owned_writer import _ProcessSocket
 
 
 class NativeLargeFrameTests(unittest.TestCase):
@@ -44,3 +48,21 @@ class NativeLargeFrameTests(unittest.TestCase):
                 self.exchange(8192)
         self.assertEqual('native_response_too_large', caught.exception.code)
         self.assertTrue(caught.exception.request_sent)
+
+    def test_stdio_response_over_limit_reports_the_same_size_error(self):
+        transport = object.__new__(_ProcessSocket)
+        transport.process = SimpleNamespace(stdout=io.StringIO('x' * 17 + '\n'))
+        transport.close = Mock()
+        native = NativeConnection()
+        self.addCleanup(native.close)
+        pending = queue.Queue(maxsize=1)
+        native._pending[1] = pending
+        native._socket = transport
+
+        with patch('rivo_relay.codex.owned_writer.MAX_STDIO_MESSAGE_CHARS', 16):
+            native._read(transport, native.generation)
+
+        error = pending.get_nowait()
+        self.assertEqual('native_response_too_large', error.code)
+        self.assertTrue(error.request_sent)
+        transport.close.assert_called_once()
