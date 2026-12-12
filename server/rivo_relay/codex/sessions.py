@@ -1226,6 +1226,9 @@ class CodexService(SessionHandoffMixin):
         self.start()
         with self.operation_gate(thread_id):
             self._assert_workspace(thread_id)
+            inspect_owner = getattr(self.connection, 'writer_owner', None)
+            if inspect_owner and inspect_owner(thread_id) in ('none', 'external', 'unknown'):
+                raise CodexError('当前会话没有可写的活动轮次', code='writer_unavailable', http_status=409)
             self._resume(thread_id)
             params = {"threadId": thread_id,
                       "input": input_items if input_items is not None else self._input(text),

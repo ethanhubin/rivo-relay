@@ -5,6 +5,7 @@ from rivo_relay.database import Database
 from rivo_relay.events import EventBus
 from rivo_relay.queue import ExecutionQueue, QueueConflict
 from rivo_relay.submissions import SubmissionStore
+from rivo_relay.codex.connection import CodexError
 from rivo_relay.codex.sessions import CodexService
 from relay_test_support.native import FakeNative
 
@@ -105,10 +106,15 @@ class QueueTests(unittest.TestCase):
         self.assertEqual('failed',self.queue.list('thread')[0]['status'])
     def test_steer_requires_expected_turn_and_consumes_item_once(self):
         self.add('a'); self.native.snapshot['activeTurnId']='active'
-        with self.assertRaises(QueueConflict): self.queue.steer('thread','a',0,'old')
-        self.queue.steer('thread','a',0,'active')
-        self.assertEqual([],self.queue.list('thread'))
-        with self.assertRaises(QueueConflict): self.queue.steer('thread','a',0,'active')
+        with patch.object(self.native, 'get_session', side_effect=AssertionError('steer read history')):
+            with self.assertRaises(CodexError):
+                self.queue.steer('thread', 'a', 0, 'old')
+            item, = self.queue.list('thread')
+            self.assertEqual('waiting', item['status'])
+            self.queue.steer('thread', 'a', item['revision'], 'active')
+            self.assertEqual([], self.queue.list('thread'))
+            with self.assertRaises(QueueConflict):
+                self.queue.steer('thread', 'a', item['revision'], 'active')
         self.assertEqual(1,len(self.native.sent))
     def test_missing_running_result_becomes_unknown_not_completed(self):
         self.add('a'); self.queue.tick(); self.queue.tick()

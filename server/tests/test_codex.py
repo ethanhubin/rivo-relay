@@ -19,6 +19,18 @@ from rivo_relay.codex.files import read_file, read_directory, upload_attachment_
 
 
 class NativeSemanticsTests(unittest.TestCase):
+    def test_steer_does_not_acquire_an_unowned_writer(self):
+        for owner in ('none', 'external', 'unknown'):
+            with self.subTest(owner=owner):
+                native = FakeNative()
+                native.writer_owner = Mock(return_value=owner)
+                service = CodexService(connection=native)
+                with self.assertRaises(CodexError) as caught:
+                    service.steer('thread', 'follow up', 'turn')
+                self.assertEqual('writer_unavailable', caught.exception.code)
+                self.assertFalse(any(method in ('thread/resume', 'turn/steer', 'thread/turns/list')
+                                     for method, _ in native.calls))
+
     def test_continue_uses_empty_input_and_native_trigger(self):
         native = FakeNative()
         service = CodexService(connection=native)
