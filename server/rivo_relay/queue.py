@@ -200,9 +200,10 @@ class ExecutionQueue:
 
     def steer(self, thread_id, item_id, revision, expected_turn):
         with self._gate(thread_id):
-            snapshot = self.codex.get_session(thread_id)
-            if snapshot.get('readOnly') or not expected_turn or snapshot['activeTurnId'] != expected_turn:
-                raise QueueConflict('Active turn changed')
+            # The writable native session checks expectedTurnId at dispatch.
+            # Reading a history snapshot here races that check and loads old media.
+            if not expected_turn:
+                raise QueueConflict('Expected turn is required')
             with self.db.transaction() as c:
                 row = c.execute("SELECT * FROM queued_tasks WHERE id=? AND thread_id=? AND status='waiting' AND revision=?", (item_id, thread_id, revision)).fetchone()
                 if row is None: raise QueueConflict('Queue item changed')

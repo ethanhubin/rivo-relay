@@ -26,7 +26,7 @@ from .writers import WriterProcesses
 from ..read_budget import read_lock
 
 
-MAX_STDIO_MESSAGE_CHARS = 64 * 1024 * 1024
+MAX_STDIO_MESSAGE_CHARS = 128 * 1024 * 1024
 
 
 class _ProcessSocket:

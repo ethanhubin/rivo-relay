@@ -74,6 +74,8 @@ class QueueNative:
         if self.error: raise self.error
         return {'threadId': thread, 'turnId': 'turn-' + str(len(self.sent))}
     def steer(self, thread, text, turn, **kwargs):
+        if self.snapshot.get('readOnly') or turn != self.snapshot.get('activeTurnId'):
+            raise CodexError('No matching writable turn', code='native_rejected', http_status=409)
         self.sent.append(kwargs)
         if self.error: raise self.error
         return {'threadId': thread, 'turnId': turn}
