@@ -265,8 +265,13 @@ class NativeConnection:
             self._closed = True
             sock = self._socket
             readers = list(self._readers)
-        if sock:
-            sock.close()
+        try:
+            if sock:
+                sock.close()
+        finally:
+            self._stop_dispatch(readers)
+
+    def _stop_dispatch(self, readers):
         self._dispatch_stop.set()
         try:
             self._events.put_nowait(None)

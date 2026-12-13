@@ -144,6 +144,125 @@ class SubmissionCoordinatorTest {
     private fun api(server: MockWebServer) = RelayApi(server.url("/").newBuilder().host("127.0.0.1").build().toString())
     private suspend fun idle(coordinator: SubmissionCoordinator) = withTimeout(5000) { coordinator.state.first { !it.busy } }
 
+    @Test fun stalledOwnershipPollAllowsNewDraftAndOtherContinueButFencesSameWriter() = runBlocking {
+        val server = MockWebServer(); server.start()
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        val vault = MemoryVault().apply {
+            value = """{"id":"release","path":"/v1/threads/blocked/ownership","label":"主动释放"}"""
+        }
+        val polling = CompletableDeferred<Unit>()
+        val finish = CompletableDeferred<Unit>()
+        val completed = mutableListOf<String>()
+        try {
+            server.enqueue(MockResponse().setBody("""{"status":"failed","errorCode":"handoff_release_failed"}"""))
+            server.enqueue(accepted())
+            server.enqueue(accepted())
+            val c = SubmissionCoordinator(api(server), scope, vault, "key", recoveryDelayMillis = 60_000,
+                onResolved = { pending, _ -> if (pending.id == "release") { polling.complete(Unit); finish.await() } },
+                failure = { fail(it.message) })
+            c.reconcile()
+            withTimeout(5000) { polling.await() }
+            c.submit("/v1/threads/blocked/continue", JSONObject(), "重复操作")
+            c.submit("/v1/threads", JSONObject(), "新建", draftId = "d") { completed += "create" }
+            withTimeout(5000) { c.state.first { it.sending.isEmpty() } }
+            c.submit("/v1/threads/native/continue", JSONObject(), "继续") { completed += "continue" }
+            withTimeout(5000) { c.state.first { it.sending.isEmpty() } }
+            assertEquals(listOf("create", "continue"), completed)
+            assertEquals("release", JSONObject(vault.value!!).getString("id"))
+            assertEquals("release", c.state.value.forThread("blocked")?.id)
+            assertEquals(3, server.requestCount)
+            finish.complete(Unit); idle(c)
+            assertNull(vault.value)
+            assertTrue(c.state.value.notice.orEmpty().contains("释放会话未完成"))
+        } finally { scope.cancel(); server.shutdown() }
+    }
+
+    @Test fun multipleUncertainReceiptsRestoreAndResolveIndependentlyWithoutReplay() = runBlocking {
+        val server = MockWebServer(); server.start()
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        val vault = MemoryVault()
+        try {
+            repeat(2) { server.enqueue(MockResponse().setBody("""{"status":"unknown"}""")) }
+            val c = SubmissionCoordinator(api(server), scope, vault, "key", recoveryDelayMillis = 60_000,
+                failure = { fail(it.message) })
+            c.submit("/v1/threads/a/ownership", JSONObject(), "释放", "one", affectedThreads = setOf("a", "b"))
+            c.submit("/v1/threads/b/turns", JSONObject(), "关联会话")
+            c.submit("/v1/threads", JSONObject(), "新建", "two", draftId = "d")
+            c.submit("/v1/threads", JSONObject(), "重复新建", draftId = "d")
+            idle(c)
+            assertEquals(2, server.requestCount)
+            val restored = SubmissionCoordinator(api(server), scope, vault, "key", recoveryDelayMillis = 60_000,
+                failure = { fail(it.message) })
+            assertEquals("one", restored.state.value.forThread("b")?.id)
+            assertEquals("two", restored.state.value.forDraft("d")?.id)
+            assertNull(restored.state.value.forDraft("another"))
+            assertTrue(restored.state.value.owns("one") && restored.state.value.owns("two"))
+            repeat(2) { server.takeRequest() }
+            server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest) =
+                    if (request.path == "/v1/submissions/two") accepted()
+                    else MockResponse().setBody("""{"status":"unknown"}""")
+            }
+            restored.reconcile(); idle(restored)
+            assertEquals("one", JSONObject(vault.value!!).getString("id"))
+            assertNull(restored.state.value.forDraft("d"))
+            assertEquals(4, server.requestCount)
+            repeat(2) { assertEquals("GET", server.takeRequest().method) }
+        } finally { scope.cancel(); server.shutdown() }
+    }
+
+    @Test fun resolvingAnotherRecordCannotPersistAnUnpreparedRequest() = runBlocking {
+        val server = MockWebServer(); server.start()
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        val vault = MemoryVault().apply {
+            value = """{"id":"old","path":"/v1/threads/native/ownership","label":"释放"}"""
+        }
+        val staged = CompletableDeferred<Unit>()
+        val ready = CompletableDeferred<Unit>()
+        try {
+            server.enqueue(accepted())
+            server.enqueue(MockResponse().setBody("""{"status":"unknown"}"""))
+            val c = SubmissionCoordinator(api(server), scope, vault, "key", recoveryDelayMillis = 60_000,
+                failure = { fail(it.message) })
+            c.submit("/v1/threads/next/turns", JSONObject(), "发送", "new",
+                prepareBody = { staged.complete(Unit); ready.await(); it })
+            withTimeout(5000) { staged.await() }
+            c.reconcile()
+            withTimeout(5000) { c.state.first { it.checking.isEmpty() } }
+            assertNull(vault.value)
+            assertTrue(c.state.value.owns("new"))
+            assertEquals(1, server.requestCount)
+            ready.complete(Unit); idle(c)
+            assertEquals("new", JSONObject(vault.value!!).getString("id"))
+            assertEquals(2, server.requestCount)
+        } finally { scope.cancel(); server.shutdown() }
+    }
+
+    @Test fun concurrentCallbacksStayBoundToTheirOriginalIds() = runBlocking {
+        val server = MockWebServer(); server.start()
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        val vault = MemoryVault()
+        val completed = mutableListOf<String>()
+        try {
+            server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                    if (request.method == "POST") return MockResponse().setBody("""{"status":"unknown"}""")
+                    val id = request.path!!.substringAfterLast('/')
+                    return MockResponse().setBody("""{"status":"accepted","submissionId":"$id","receipt":{"threadId":"$id"}}""")
+                }
+            }
+            val c = SubmissionCoordinator(api(server), scope, vault, "key", recoveryDelayMillis = 60_000,
+                failure = { fail(it.message) })
+            for (id in listOf("a", "b")) c.submit("/v1/threads/$id/pin", JSONObject(), "置顶", id) {
+                completed += id + it.getString("threadId")
+            }
+            idle(c); c.reconcile(); idle(c)
+            assertEquals(listOf("aa", "bb"), completed.sorted())
+            assertNull(vault.value)
+            assertEquals(4, server.requestCount)
+        } finally { scope.cancel(); server.shutdown() }
+    }
+
     @Test fun acceptedReceiptIsNeverDowngradedWhenLocalPersistenceFails() = runBlocking {
         for (failOutcome in listOf(true, false)) {
             val server = MockWebServer(); server.start()

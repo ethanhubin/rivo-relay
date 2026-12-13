@@ -53,12 +53,13 @@ internal fun SettingsNodeUsage(connection: NodeConnection, api: RelayApi, refres
         }
     }
     val state by catalog.state.collectAsState()
-    val submission = submissions?.state?.collectAsState()?.value ?: SubmissionState(busy = true)
+    val submission = submissions?.state?.collectAsState()?.value ?: SubmissionState()
     val connectionStatus by api.connectionStatus.collectAsState()
     var detailsOpen by remember { mutableStateOf(false) }
     LaunchedEffect(catalog, refresh) { catalog.refreshUsage(true)?.join() }
     val usage = state.usage
-    val canReset = !submission.busy && submission.pending == null &&
+    val resetPending = submission.forPath(USAGE_RESET_PATH) != null
+    val canReset = submissions != null && !resetPending &&
         !connectionStatus.failed && connectionStatus.httpCode in 200..299
     SettingsWeeklyUsage(usage, state.usageLoading, state.usageError) {
         detailsOpen = true
@@ -67,13 +68,13 @@ internal fun SettingsNodeUsage(connection: NodeConnection, api: RelayApi, refres
     }
     if (detailsOpen) UsageDetailsDialog(usage, state.usageLoading, operationError ?: state.usageError,
         onRefresh = { catalog.refreshUsage(true) }, onDismiss = { detailsOpen = false }, nodeName = connection.name,
-        canReset = canReset, resetPending = submission.pending?.path == USAGE_RESET_PATH,
-        resetNotice = if (submission.pending?.path == USAGE_RESET_PATH) submission.notice else state.usageResetNotice,
+        canReset = canReset, resetPending = resetPending,
+        resetNotice = if (resetPending) submission.resetNotice else state.usageResetNotice,
         onReset = { creditId ->
             if (canReset) {
                 operationError = null
                 catalog.clearUsageResetNotice()
-                submissions?.submit(USAGE_RESET_PATH, JSONObject().put("creditId", creditId), "重置额度")
+                submissions.submit(USAGE_RESET_PATH, JSONObject().put("creditId", creditId), "重置额度")
             }
         }, onReconcile = { submissions?.reconcile() })
 }

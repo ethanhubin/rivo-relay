@@ -4,11 +4,75 @@ import dev.rivo.relay.connection.CredentialStorage
 import dev.rivo.relay.data.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 import java.util.UUID
 
-data class PendingSubmission(val id: String, val path: String, val label: String, val threadId: String? = null, val interaction: InteractionIdentity? = null)
-data class SubmissionState(val busy: Boolean = false, val pending: PendingSubmission? = null, val notice: String? = null, val reconciling: Boolean = false, val resolvedRevision: Long = 0)
+private fun pathThread(path: String) = Regex("^/v1/threads/([^/]+)/").find(path)?.groupValues?.get(1)
+    ?.let { java.net.URLDecoder.decode(it, "UTF-8") }
+
+data class PendingSubmission(
+    val id: String, val path: String, val label: String, val threadId: String? = null,
+    val interaction: InteractionIdentity? = null, val draftId: String? = null,
+    val affectedThreads: Set<String> = emptySet(),
+) {
+    // A provisional receipt (e.g. fork) must never replace the frozen source.
+    private val source = pathThread(path) ?: interaction?.sessionId
+    val targets = affectedThreads + setOfNotNull(source, threadId.takeIf { source == null || path.endsWith("/fork") })
+
+    fun conflicts(other: PendingSubmission): Boolean {
+        if (id == other.id || targets.any { it in other.targets }) return true
+        if (draftId != null && draftId == other.draftId) return true
+        if (path != other.path) return false
+        // Legacy creates have no local draft identity. Fence creation only.
+        if (path == "/v1/threads") return draftId == null || other.draftId == null
+        return targets.isEmpty() || other.targets.isEmpty() || path.startsWith("/v1/todos/")
+    }
+
+    fun encode(): JSONObject = JSONObject().put("id", id).put("path", path).put("label", label)
+        .put("threadId", threadId).put("interaction", interaction?.responseBody(JSONObject()))
+        .put("draftId", draftId).put("affectedThreads", JSONArray(affectedThreads.toList()))
+}
+
+data class SubmissionState(
+    val records: List<PendingSubmission> = emptyList(),
+    val sending: Set<String> = emptySet(), val checking: Set<String> = emptySet(),
+    val notice: String? = null, val resetNotice: String? = null, val resolvedRevision: Long = 0,
+) {
+    val busy get() = sending.isNotEmpty() || checking.isNotEmpty()
+    val pending get() = records.firstOrNull()
+    fun owns(id: String) = records.any { it.id == id }
+    fun forThread(id: String?) = records.firstOrNull { id != null && id in it.targets }
+    fun forDraft(id: String?) = records.firstOrNull {
+        it.path == "/v1/threads" && it.draftId == null || id != null && it.draftId == id
+    }
+    fun forPath(path: String) = records.firstOrNull { it.path == path }
+}
+
+private fun restoreSubmissions(raw: String?): List<PendingSubmission> {
+    if (raw == null) return emptyList()
+    try {
+        val root = JSONObject(raw)
+        val entries = if (root.has("submissions")) root.getJSONArray("submissions") else JSONArray().put(root)
+        val records = List(entries.length()) { index ->
+            val j = entries.getJSONObject(index)
+            val id = j.getString("id"); val path = j.getString("path")
+            require(id.isNotBlank() && path.startsWith("/v1/"))
+            val affected = if (j.has("affectedThreads")) j.getJSONArray("affectedThreads") else JSONArray()
+            PendingSubmission(id, path, j.getString("label"), j.string("threadId").takeIf(String::isNotBlank),
+                j.optJSONObject("interaction")?.let(::interactionIdentity), j.string("draftId").takeIf(String::isNotBlank),
+                List(affected.length()) { affected.getString(it) }.toSet())
+        }
+        require(records.isNotEmpty() && records.distinctBy { it.id }.size == records.size)
+        return records
+    } catch (e: Exception) {
+        throw IllegalArgumentException("无法读取未确认提交记录，已保留原记录，未允许重新提交", e)
+    }
+}
+
 data class BatchSubmission(val path: String, val body: JSONObject, val label: String)
 
 /** Retain and retry orphaned durable checkpoints after temporary read/save failures. */
@@ -49,24 +113,17 @@ class SubmissionCoordinator(private val api: RelayApi, private val scope: Corout
     private val recoveryDelayMillis: Long = 3_000,
     private val recoveryIntervalMillis: Long = 10_000,
     private val failure: (Throwable) -> Unit) {
-    private val mutable = MutableStateFlow(SubmissionState(pending = vault.read(storageKey)?.let {
-        try {
-            val j = JSONObject(it)
-            val id = j.getString("id"); val path = j.getString("path")
-            require(id.isNotBlank() && path.startsWith("/v1/"))
-            PendingSubmission(id, path, j.getString("label"), j.string("threadId").takeIf(String::isNotBlank), j.optJSONObject("interaction")?.let(::interactionIdentity))
-        } catch (e: Exception) {
-            throw IllegalArgumentException("无法读取未确认提交记录，已保留原记录，未允许重新提交", e)
-        }
-    }))
+    private val storageLock = Mutex()
+    private var durable = restoreSubmissions(vault.read(storageKey))
+    private val mutable = MutableStateFlow(SubmissionState(records = durable))
     val state = mutable.asStateFlow()
     init {
         require(recoveryDelayMillis >= 0 && recoveryIntervalMillis > 0)
         // Recovery belongs to the node scope, not the currently composed screen.
         // Only read/fence the original ID; never replay a mutation after uncertainty.
         scope.launch {
-            state.map { it.pending?.id }.distinctUntilChanged().collectLatest { id ->
-                if (id != null) {
+            state.map { it.records.isNotEmpty() }.distinctUntilChanged().collectLatest { hasPending ->
+                if (hasPending) {
                     delay(recoveryDelayMillis)
                     while (isActive) {
                         reconcile()
@@ -76,7 +133,7 @@ class SubmissionCoordinator(private val api: RelayApi, private val scope: Corout
             }
         }
     }
-    private var afterAccepted: ((JSONObject) -> Unit)? = null
+    private val afterAccepted = ConcurrentHashMap<String, (JSONObject) -> Unit>()
     private fun validateResponse(pending: PendingSubmission, response: JSONObject) {
         val returnedId = response.string("submissionId")
         if (returnedId.isNotBlank() && returnedId != pending.id)
@@ -87,8 +144,7 @@ class SubmissionCoordinator(private val api: RelayApi, private val scope: Corout
                 "额度重置回执不完整，将继续核对原操作"
             }
         }
-        val expectedThread = Regex("^/v1/threads/([^/]+)/").find(pending.path)?.groupValues?.get(1)
-            ?.let { java.net.URLDecoder.decode(it, "UTF-8") }
+        val expectedThread = pathThread(pending.path)
         val returnedThread = response.optJSONObject("receipt")?.string("threadId").orEmpty()
         if (expectedThread != null && !pending.path.endsWith("/fork") && returnedThread.isNotBlank() && returnedThread != expectedThread)
             throw IllegalArgumentException("回执对应其他会话，将继续自动核对")
@@ -120,6 +176,7 @@ class SubmissionCoordinator(private val api: RelayApi, private val scope: Corout
         "usage_reset_account_unverified" -> "无法确认当前 ChatGPT 账户，未重置额度"
         "usage_reset_account_changed" -> "登录账户已变化，请核对原重置操作"
         "native_auth_required" -> "Codex 登录已失效，请在后台重新授权并检查独立后台登录状态。无需重新配对手机。"
+        "handoff_release_failed" -> "释放会话未完成，请刷新后查看写锁状态，再选择恢复或重试。"
         "writer_still_held" -> "会话仍被进程持有，未确认释放成功"
         "handoff_changed", "handoff_confirmation_required" -> "持锁进程或关联会话已变化，请重新操作并确认"
         "handoff_acquire_failed" -> "原进程已结束，但新运行时尚未取得会话权限"
@@ -127,32 +184,57 @@ class SubmissionCoordinator(private val api: RelayApi, private val scope: Corout
         else -> response.optJSONObject("error")?.string("message").orEmpty().ifBlank { "$label 未完成" }
     }
     fun clearNotice() { mutable.update { it.copy(notice = null) } }
-    private suspend fun save(pending: PendingSubmission?) {
-        withContext(Dispatchers.IO) {
-            if (pending == null) vault.remove(storageKey)
-            else vault.save(storageKey, JSONObject().put("id", pending.id).put("path", pending.path).put("label", pending.label).put("threadId", pending.threadId).put("interaction", pending.interaction?.responseBody(JSONObject())).toString())
+    // Serialize read-modify-write, including deletion. A second submission may
+    // still be staging attachments and must not be persisted by another receipt.
+    private suspend fun persist(record: PendingSubmission, remove: Boolean = false) {
+        withContext(Dispatchers.IO + NonCancellable) {
+            storageLock.withLock {
+                val others = durable.filterNot { it.id == record.id }
+                val next = if (remove) others else others + record
+                when (next.size) {
+                    0 -> vault.remove(storageKey)
+                    1 -> vault.save(storageKey, next.single().encode().toString())
+                    else -> vault.save(storageKey, JSONObject().put("submissions", JSONArray(next.map { it.encode() })).toString())
+                }
+                durable = next
+            }
         }
-        mutable.update { it.copy(pending = pending) }
+    }
+    private suspend fun retire(record: PendingSubmission, reconciled: JSONObject? = null): ((JSONObject) -> Unit)? {
+        val message = reconciled?.takeIf { it.string("status") == "failed" }?.let { failureMessage(it, record.label) }
+        persist(record, remove = true)
+        // Publish the terminal notice and unlock together, after the durable write.
+        mutable.update { state ->
+            state.copy(records = state.records.filterNot { it.id == record.id },
+                notice = message ?: state.notice,
+                resetNotice = if (record.path == USAGE_RESET_PATH) null else state.resetNotice,
+                resolvedRevision = if (reconciled == null) state.resolvedRevision else state.resolvedRevision + 1)
+        }
+        return afterAccepted.remove(record.id)
     }
     private suspend fun retainReceipt(pending: PendingSubmission, response: JSONObject) {
         val threadId = response.optJSONObject("receipt")?.string("threadId")?.takeIf(String::isNotBlank) ?: pending.threadId
-        if (threadId != pending.threadId) save(pending.copy(threadId = threadId))
+        if (threadId == pending.threadId) return
+        val updated = pending.copy(threadId = threadId)
+        persist(updated)
+        mutable.update { state -> state.copy(records = state.records.map { if (it.id == pending.id) updated else it }) }
     }
     fun submit(path: String, body: JSONObject, label: String, submissionId: String = UUID.randomUUID().toString(),
+        draftId: String? = null, targetThread: String? = null, affectedThreads: Set<String> = emptySet(),
         prepared: (PendingSubmission) -> Unit = {}, beforeSend: suspend (PendingSubmission) -> Unit = {},
         prepareBody: suspend (JSONObject) -> JSONObject = { it }, accepted: (JSONObject) -> Unit = {}) {
-        val originalThread = Regex("^/v1/threads/([^/]+)/").find(path)?.groupValues?.get(1)?.let { java.net.URLDecoder.decode(it, "UTF-8") }
+        val originalThread = pathThread(path)
         val identity = if (path == "/v1/interactions/respond") interactionIdentity(body) else null
-        val pending = PendingSubmission(submissionId, path, label, originalThread ?: identity?.sessionId, identity)
+        val pending = PendingSubmission(submissionId, path, label, originalThread ?: identity?.sessionId ?: targetThread, identity, draftId, affectedThreads.toSet())
         val frozenBody = copyJsonObject(body).put("submissionId", pending.id)
         while (true) {
             val current = mutable.value
-            if (current.busy || current.pending != null) return
+            if (pending.id in current.sending || pending.id in current.checking || current.records.any(pending::conflicts)) return
             // Publish ownership before prepared()/attachment staging can create
             // durable overlays. Orphan recovery must not fence this live ID.
-            if (mutable.compareAndSet(current, current.copy(busy = true, pending = pending, notice = null))) break
+            if (mutable.compareAndSet(current, current.copy(sending = current.sending + pending.id, records = current.records + pending, notice = null))) break
         }
-        afterAccepted = accepted
+        afterAccepted[pending.id] = accepted
         scope.launch {
             var completed: JSONObject? = null
             var requestStarted = false
@@ -160,16 +242,17 @@ class SubmissionCoordinator(private val api: RelayApi, private val scope: Corout
             try {
                 prepared(pending)
                 val requestBody = prepareBody(frozenBody)
-                save(pending)
+                persist(pending)
+                ensureActive()
                 beforeSend(pending)
                 requestStarted = true
                 val response = api.call(path, "POST", requestBody)
                 terminalResponse = response.string("status") in setOf("accepted", "failed")
                 validateResponse(pending, response)
                 when (response.string("status")) {
-                    "accepted" -> { onResolved(pending, response); save(null); afterAccepted = null; mutable.update { it.copy(notice = null) }; completed = response.optJSONObject("receipt") ?: JSONObject() }
-                    "failed" -> { onResolved(pending, response); save(null); afterAccepted = null; failure(ApiException(422, "submission_failed", failureMessage(response, label))) }
-                    else -> { onResolved(pending, response); retainReceipt(pending, response); mutable.update { it.copy(notice = "$label 结果待核对，不会自动重发") } }
+                    "accepted" -> { onResolved(pending, response); retire(pending); completed = response.optJSONObject("receipt") ?: JSONObject() }
+                    "failed" -> { onResolved(pending, response); retire(pending); failure(ApiException(422, "submission_failed", failureMessage(response, label))) }
+                    else -> { onResolved(pending, response); retainReceipt(pending, response) }
                 }
             } catch (e: Exception) {
                 // A local persistence error cannot undo an authoritative receipt.
@@ -178,19 +261,19 @@ class SubmissionCoordinator(private val api: RelayApi, private val scope: Corout
                     if (e !is CancellationException) failure(e)
                 } else {
                     // A conflicting ID belongs to the original request, not this continuation.
-                    if (e is ApiException && e.code == "submission_conflict") afterAccepted = null
+                    if (e is ApiException && e.code == "submission_conflict") afterAccepted.remove(pending.id)
                     val definitive = !requestStarted || e is ApiException && e.status in 400..499 &&
                         e.status != 408 && e.code != "submission_conflict"
                     val reported = withContext(NonCancellable) {
                         recordSubmissionFailure(e, definitive,
                             record = { onResolved(pending, JSONObject().put("status", if (definitive) "failed" else "unknown")) },
-                            clear = { save(null); afterAccepted = null })
+                            clear = { retire(pending) })
                     }
                     // An uncertain send is represented by the durable pending receipt.
                     // Do not stack a global transport error on top of that actionable state.
                     if (reported !is CancellationException && (definitive || reported !== e || e is ApiException || e !is java.io.IOException)) failure(reported)
                 }
-            } finally { mutable.update { it.copy(busy = false) } }
+            } finally { mutable.update { it.copy(sending = it.sending - pending.id) } }
             completed?.let { complete(accepted, it) }
         }
     }
@@ -212,15 +295,14 @@ class SubmissionCoordinator(private val api: RelayApi, private val scope: Corout
         next(0)
     }
     fun reconcile() {
-        val pending: PendingSubmission
+        for (record in mutable.value.records) reconcile(record)
+    }
+
+    private fun reconcile(pending: PendingSubmission) {
         while (true) {
             val current = mutable.value
-            val candidate = current.pending ?: return
-            if (current.busy) return
-            if (mutable.compareAndSet(current, current.copy(busy = true, reconciling = true))) {
-                pending = candidate
-                break
-            }
+            if (pending.id in current.sending || pending.id in current.checking || pending !in current.records) return
+            if (mutable.compareAndSet(current, current.copy(checking = current.checking + pending.id))) break
         }
         scope.launch {
             var completed: Pair<(JSONObject) -> Unit, JSONObject>? = null
@@ -237,22 +319,20 @@ class SubmissionCoordinator(private val api: RelayApi, private val scope: Corout
                 when (response.string("status")) {
                     "accepted", "failed" -> {
                         onResolved(pending, response)
-                        save(null)
-                        val completion = afterAccepted; afterAccepted = null
-                        val succeeded = response.string("status") == "accepted"
-                        mutable.update { it.copy(notice = if (succeeded) null else failureMessage(response, pending.label), resolvedRevision = it.resolvedRevision + 1) }
-                        if (succeeded && completion != null)
+                        val completion = retire(pending, response)
+                        if (response.string("status") == "accepted" && completion != null)
                             completed = completion to (response.optJSONObject("receipt") ?: JSONObject())
                     }
                     else -> {
                         onResolved(pending, response); retainReceipt(pending, response)
-                        val notice = if (pending.path == USAGE_RESET_PATH) when (response.string("recoveryErrorCode")) {
+                        if (pending.path != USAGE_RESET_PATH) return@launch
+                        val notice = when (response.string("recoveryErrorCode")) {
                             "usage_reset_account_changed" -> "登录账户已变化，请恢复原账户后核对；原重置结果仍未知"
                             "usage_reset_account_unverified", "native_auth_required" -> "请恢复原 ChatGPT 账户登录后核对；原重置结果仍未知"
                             "usage_reset_unsupported" -> "请更新节点后核对原重置操作，勿另行重复兑换"
                             else -> "额度重置结果待核对，正在使用原操作身份恢复"
-                        } else "节点仍未确认该操作结果，请稍后核对。"
-                        mutable.update { it.copy(notice = notice) }
+                        }
+                        mutable.update { it.copy(resetNotice = notice) }
                     }
                 }
             } catch (e: Exception) {
@@ -260,9 +340,8 @@ class SubmissionCoordinator(private val api: RelayApi, private val scope: Corout
                 // Retain the durable ID and try again; authentication errors still need attention.
                 if (e !is CancellationException && (receivedResponse || e is ApiException && e.status == 401)) failure(e)
             }
-            finally { mutable.update { it.copy(busy = false, reconciling = false) } }
-            // Clear the old owner before invoking a continuation. A batch may synchronously
-            // start its next submission, whose busy flag/callback must not be reset by this read.
+            finally { mutable.update { it.copy(checking = it.checking - pending.id) } }
+            // A continuation can synchronously reserve the next ID for this target.
             completed?.let { (completion, receipt) -> complete(completion, receipt) }
         }
     }
