@@ -371,6 +371,8 @@ class Handler(BaseHTTPRequestHandler):
                 update_body = self.read_body(limit=4096)
                 if path[-1] == 'update-activate':
                     with self.app.update_gate.lock:
+                        if self.app.update_gate.reason == 'maintenance':
+                            raise ApiError(409, 'node_updating', '节点正在更新')
                         self.app.update_gate.until = 0
                         self.app.update_gate.lease = None
                     self.send_json(200, {'ready': True})
@@ -409,12 +411,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(200, {'kind': 'relay', 'nodeId': self.app.config.node_id,
                     'name': self.app.node_name.get(),
                     'releaseCode': int(os.environ.get('RIVO_RELEASE_CODE', '0')),
-                    'nativeConnected': bool(self.app.codex.status().get('connected')),
+                    **self.app.native_health(),
                     'apps': self.app.presence.snapshot(authorized),
                     'update': update})
                 return
             if self.command == "GET" and path == ["health"]:
-                self.send_json(200, {"status": "ok", "nodeId": self.app.config.node_id, "releaseCode": int(os.environ.get("RIVO_RELEASE_CODE", "0")), "nativeConnected": bool(self.app.codex.status().get("connected"))})
+                self.send_json(200, {"status": "ok", "nodeId": self.app.config.node_id,
+                                     "releaseCode": int(os.environ.get("RIVO_RELEASE_CODE", "0")),
+                                     **self.app.native_health()})
                 return
             if self.command == 'GET' and path == ['v1', 'app-updates', 'latest']:
                 try:

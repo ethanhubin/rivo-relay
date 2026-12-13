@@ -14,6 +14,14 @@
 
 边界：这些是被动事件，不是持续健康探测；没有请求的时间段不能推断服务可用。`/health` 只证明 HTTP 存活。进程强制退出可能没有结束事件，需结合系统服务日志。日志仍沿用系统/部署现有保存方式，本次没有自动轮转、保留周期或告警配置；长期采集前应为文件日志配置轮转，并确认 journald 保留期限。
 
+## Codex 更新后的自动恢复
+
+使用 `--codex-runtime stdio` 时，Relay 每 10 秒检查配置路径上的文件是否与启动各子进程时一致。`/health` 的 HTTP 200 表示节点仍在响应。请同时查看 `nativeConnected` 和 `nativeIssue`。检测到可执行文件已替换（`native_executable_changed`）、路径暂不可用（`native_executable_unavailable`）或进程身份校验失败（`native_host_unverified`）时，节点将 `nativeConnected` 报为 false。`/internal/monitor` 使用同一口径。
+
+只有检测到文件替换才会尝试自动切换。Relay 先启动并核验新的本机 Codex 进程，确认请求、队列、提交、会话、子任务和持续目标均允许切换后，才关闭自己持有的旧进程。待审批、尚未发送首条消息的会话、状态不明或节点正在升级时会暂缓。切换不会重发任务，也不会重启桌面端或外部守护进程。
+
+在托管节点的 `workspace/auto-update/node.log` 中查找 `stdio_recovery`。出现 `waiting_idle` 时检查未完成的工作，`recovered` 表示连接已切换。恢复验收应再读取原会话，核对历史状态和任务回执。
+
 ## 读取拥堵保护
 
 普通鉴权 GET 的业务路由使用 30 秒协作式读取预算；同会话操作锁、writer 锁、历史一致性锁等待和只读原生 RPC 等待会检查预算。经连接器访问的本地明文 HTTP 还能检测对端断开，停止等待并清理 RPC pending；不终止原生运行时。超限返回 `504/read_deadline`。SSE、文件传输以及 POST/PATCH 等提交操作不进入该预算。已发出的 resume、修复或写操作仍保留原有结果核对语义，不因 HTTP 读取预算强制中断。

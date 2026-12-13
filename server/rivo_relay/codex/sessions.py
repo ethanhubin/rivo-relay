@@ -213,7 +213,7 @@ class CodexService(SessionHandoffMixin):
     def idle_for_update(self):
         return self.update_blocker() is None
 
-    def update_blocker(self):
+    def update_blocker(self, *, recovery_journal=None):
         # Metadata only: never resume a writer or repair history to authorize a stop.
         from ..read_budget import ReadStopped, read_budget, read_lock
         try:
@@ -232,7 +232,7 @@ class CodexService(SessionHandoffMixin):
                 # inspect their own writer without serial round trips across writers.
                 with ThreadPoolExecutor(max_workers=8) as executor:
                     checks = [executor.submit(copy_context().run, self._thread_update_blocker,
-                                              tid, tid in empty, tid in unmaterialized)
+                                              tid, tid in empty, tid in unmaterialized, recovery_journal)
                               for tid in threads]
                     blockers = {check.result() for check in checks}
                 for reason in ('native_waiting_user', 'native_running', 'native_check_timeout', 'native_state_unknown'):
@@ -244,7 +244,7 @@ class CodexService(SessionHandoffMixin):
             return 'native_state_unknown'
         return None
 
-    def _thread_update_blocker(self, thread_id, empty, unmaterialized):
+    def _thread_update_blocker(self, thread_id, empty, unmaterialized, recovery_journal=None):
         from ..read_budget import ReadStopped
         try:
             if self.interactions.list(thread_id):
@@ -273,7 +273,12 @@ class CodexService(SessionHandoffMixin):
                         native_status = native_status.get('type')
                     if native_status != 'notLoaded':
                         return 'native_state_unknown'
-                    status = self._external_execution([{'id': thread_id, 'status': native_status}]).get(thread_id)
+                    # The old image can no longer attest a local journal after
+                    # replacement. Only a verified candidate may inspect it.
+                    if recovery_journal is not None:
+                        status = recovery_journal.execution_states([thread_id]).get(thread_id)
+                    else:
+                        status = self._external_execution([{'id': thread_id, 'status': native_status}]).get(thread_id)
                     return {'idle': None, 'running': 'native_running'}.get(status, 'native_state_unknown')
             try:
                 goal = self.read_goal(thread_id).get('goal')

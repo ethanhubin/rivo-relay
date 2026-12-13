@@ -15,6 +15,9 @@ def clean_report(value):
         result['releaseCode'] = value['releaseCode']
     if type(value.get('nativeConnected')) is bool:
         result['nativeConnected'] = value['nativeConnected']
+    if value.get('nativeIssue') in ('native_executable_changed', 'native_executable_unavailable',
+                                    'native_host_unverified'):
+        result['nativeIssue'] = value['nativeIssue']
     apps = value.get('apps')
     if isinstance(apps, dict) and all(type(apps.get(k)) is int and 0 <= apps[k] <= 1000000
                                     for k in ('activePairings', 'inFlightRequests', 'activityWindowSeconds')):
