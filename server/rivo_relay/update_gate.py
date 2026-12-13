@@ -58,11 +58,36 @@ class UpdateGate:
             app.queue._tick_lock.release()
 
     def acquire(self, app):
+        return self._reserve(app, lambda: app.codex.update_blocker(), maintenance=False)
+
+    def maintenance_blocker(self, app):
+        # Preflight only. Never take over an update trial or an issued lease.
+        with self.lock:
+            if self.until > time.monotonic():
+                return 'waiting_idle'
+            previous = self.reason
+            try:
+                return None if self._local_idle(app) else self.reason
+            finally:
+                self.reason = previous
+
+    def run_when_idle(self, app, blocker, action):
+        """Use the same admission checks without issuing or borrowing a stop lease."""
+        if not self._reserve(app, blocker, maintenance=True):
+            return False
+        try:
+            return action()
+        finally:
+            with self.lock:
+                self.until = 0
+                self.reason = 'not_checked'
+
+    def _reserve(self, app, blocker, *, maintenance):
         if not self.lock.acquire(blocking=False):
             return False
         try:
             if self.until > time.monotonic():
-                return self.reason == 'ready'
+                return not maintenance and self.reason == 'ready'
             if not self._local_idle(app):
                 return False
             reservation = secrets.token_hex(16)
@@ -74,9 +99,9 @@ class UpdateGate:
         # Never hold admission/queue locks during native RPC. An overrun opens
         # admission automatically and cannot later authorize a delayed shutdown.
         try:
-            blocker = app.codex.update_blocker()
+            reason = blocker()
         except Exception:
-            blocker = 'native_state_unknown'
+            reason = 'native_state_unknown'
         with self.lock:
             if self.lease != reservation or self.until != deadline:
                 return False
@@ -84,21 +109,28 @@ class UpdateGate:
                 self.reason = 'native_check_timeout'
                 if time.monotonic() >= deadline:
                     return False
-                if blocker is not None:
-                    self.reason = blocker
+                if reason is not None:
+                    self.reason = reason
                     return False
                 if not self._local_idle(app):
                     return False
+                if maintenance:
+                    self.lease = None
+                    self.until = float('inf')
+                    self.reason = 'maintenance'
+                    return True
                 self.until = time.monotonic() + 10
                 self.reason = 'ready'
                 return True
             finally:
-                if self.reason != 'ready':
+                if self.reason not in ('ready', 'maintenance'):
                     self.until = 0
                     self.lease = None
 
     def consume(self, lease):
         with self.lock:
+            if self.reason == 'maintenance':
+                return False
             if not lease or lease != self.lease or self.until <= time.monotonic() or self.requests:
                 self.reason = 'lease_expired'
                 return False

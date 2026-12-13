@@ -64,8 +64,8 @@ class RuntimeConnection:
 
     def _observe_backend_generation(self, name):
         """Retire one writer even if its old disconnect notification arrived late."""
-        backend = self._backend(name)
         with self._lock:
+            backend = self._backend(name)
             if self._backend_generations.get(name) == backend.generation:
                 return
             self._backend_generations[name] = backend.generation
@@ -157,6 +157,21 @@ class RuntimeConnection:
             result = set(self._subscriptions)
         result.update(getattr(self.native, 'update_threads', lambda: [])())
         return result
+
+    def replace_stdio(self, previous, candidate):
+        """Publish an already verified pool only inside the idle admission gate."""
+        with self._start_close_locks['app_server'], self._lock:
+            if (self.mode != 'stdio' or self._closed or self.native is not previous
+                    or self._requests or not candidate.status().get('metadataConnected')):
+                return False
+            previous.on_event = lambda _: None
+            self.native = candidate
+            candidate.on_event = lambda event: self._event('app_server', event)
+            self._backend_generations['app_server'] = candidate.generation
+            self._pins.clear()
+            self._subscriptions.clear()
+            self.generation = uuid.uuid4().hex
+            return True
 
     def status(self):
         with self._lock:
@@ -318,6 +333,8 @@ class RuntimeConnection:
         self._observe_backend_generation(name)
         forwarded = {**event, 'connectionId': self.generation, 'writerKind': name}
         with self._lock:
+            if backend is not self._backend(name) or forwarded['connectionId'] != self.generation:
+                return
             thread_id = event.get('params', {}).get('threadId')
             if thread_id in self._pins and self._pins[thread_id] != name:
                 return

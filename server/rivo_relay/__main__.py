@@ -160,6 +160,10 @@ def serve(config: Config, native_socket: Path | None, *, lan_discovery: bool = F
             if config.runtime == 'codex':
                 native.activity.start()
                 app.queue.start()
+                if config.codex_runtime == 'stdio':
+                    from .codex.stdio_recovery import StdioRecovery
+                    app.stdio_recovery = StdioRecovery(app)
+                    app.stdio_recovery.worker.start()
             tls = None
             if config.cert:
                 tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

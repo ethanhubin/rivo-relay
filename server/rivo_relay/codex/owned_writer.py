@@ -29,6 +29,16 @@ from ..read_budget import read_lock
 MAX_STDIO_MESSAGE_CHARS = 128 * 1024 * 1024
 
 
+def executable_identity(path):
+    # An app bundle can be replaced atomically while its old pipes stay open.
+    # This is only a change detector. It never substitutes for host verification.
+    try:
+        info = os.stat(path)
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+    except OSError:
+        return None
+
+
 class _ProcessSocket:
     def __init__(self, process):
         self.process = process
@@ -156,6 +166,8 @@ class OwnedWriter(NativeConnection):
         self.socket_path = None
         self.process = None
         self._identity = None
+        self.image = None
+        self.identity_failed = False
         self._history_request = None
         from .host_commands import NativeProcessCommands
         self._commands = NativeProcessCommands(self)
@@ -191,6 +203,7 @@ class OwnedWriter(NativeConnection):
                     # Match Desktop's Windows sandbox feature configuration.
                     # This does not guarantee Session 0 runner compatibility.
                     command += ['--enable', 'windows_sandbox_service']
+                self.image = executable_identity(command[0])
                 self.process = spawn(command,
                     cwd=str(self.codex_home), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL, text=True, encoding='utf-8', errors='replace', **options)
@@ -254,7 +267,9 @@ class OwnedWriter(NativeConnection):
     def native_host_info(self):
         if (not self.process or self.process.poll() is not None or not self._identity
                 or WriterProcesses(self.codex_home).identity(self.process.pid) != self._identity):
+            self.identity_failed = True
             raise CodexError('会话 writer 身份已变化', code='native_host_unverified', http_status=409)
+        self.identity_failed = False
         return {**self.descriptor, 'pid': self.process.pid, 'processStart': self._identity['start'],
                 'generation': self.generation, 'identityMethod': 'relay-owned-child', 'processStartMethod': 'windows-filetime' if os.name == 'nt' else 'ps-lstart',
                 'platform': sys.platform, 'hostName': socket.gethostname()}
@@ -364,6 +379,42 @@ class SessionWriters:
     def update_threads(self):
         with self._lock:
             return set(self._writers)
+
+    def stdio_issue(self, executable):
+        current = executable_identity(executable)
+        if current is None:
+            return 'native_executable_unavailable'
+        with self._lock:
+            writers = [self.metadata._writer, *self._writers.values()]
+            if any(w.image is not None and w.image != current for w in writers):
+                return 'native_executable_changed'
+            if any(w.identity_failed for w in writers):
+                return 'native_host_unverified'
+        return None
+
+    def loaded_child_blocker(self):
+        # A session process can also own subagents without a separate entry
+        # in _writers. Check them on their actual transport before retirement.
+        from .projects import pages
+        with self._lock:
+            if self._requests:
+                return 'native_waiting_user'
+            assigned = dict(self._writers)
+            if self._children != set(assigned.values()):
+                return 'native_state_unknown'
+        for writer in set(assigned.values()):
+            for tid in pages(writer, 'thread/loaded/list'):
+                if not isinstance(tid, str) or not tid:
+                    return 'native_state_unknown'
+                if assigned.get(tid) is writer:
+                    continue  # checked by CodexService.update_blocker
+                thread = writer.request('thread/read', {'threadId': tid, 'includeTurns': False})['thread']
+                if thread.get('id') != tid or thread.get('status', {}).get('type') != 'idle':
+                    return 'native_state_unknown'
+                goal = writer.request('thread/goal/get', {'threadId': tid})['goal']
+                if goal and goal.get('status') == 'active':
+                    return 'native_running'
+        return None
 
     def status(self):
         result = self.metadata.status()

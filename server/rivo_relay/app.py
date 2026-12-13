@@ -39,6 +39,7 @@ class RelayApp:
         self.config = config
         from .update_gate import UpdateGate
         self.update_gate = UpdateGate()
+        self.stdio_recovery = None
         from .presence import Presence
         self.presence = Presence()
         self.node_name = NodeName()
@@ -86,6 +87,11 @@ class RelayApp:
         self._todo_dispatch_lock = threading.RLock()
         # serve holds an exclusive file lock before constructing the app.
         self.submissions.recover_pending()
+
+    def native_health(self):
+        issue = self.stdio_recovery.issue() if self.stdio_recovery else None
+        return {'nativeConnected': bool(self.codex.status().get('connected')) and not issue,
+                **({'nativeIssue': issue} if issue else {})}
 
     def node(self) -> dict:
         from .compatibility import declaration
@@ -282,6 +288,8 @@ class RelayApp:
                            submitted_payload, dispatch)
 
     def close(self):
+        if self.stdio_recovery:
+            self.stdio_recovery.close()
         self.queue.close()
         self.media.close()
         self.events.close()
