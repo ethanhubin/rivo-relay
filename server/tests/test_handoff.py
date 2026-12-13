@@ -405,6 +405,18 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(1, len(service.interactions.list('unrelated')))
         writers.restart.assert_not_called()
 
+    def test_process_permission_denial_is_definitive_without_unpausing_queues(self):
+        service, native, writers = self.service()
+        writers.terminate.side_effect = PermissionError(1, 'denied')
+        with self.assertRaises(CodexError) as caught:
+            service.handoff(TID, 'release', owner='phone', ticket='ticket', confirmed=True)
+        self.assertTrue(caught.exception.definite)
+        self.assertEqual('handoff_release_failed', caught.exception.code)
+        for target in (TID, OTHER):
+            state = service.observations_for(target)[('ownership', '')]
+            self.assertEqual('failed', state['releaseState'])
+            self.assertTrue(state['released'])
+
     def test_release_failure_keeps_queue_fence_but_never_marks_verified(self):
         service, native, writers = self.service()
         writers.terminate.side_effect = CodexError('still held', code='writer_still_held')

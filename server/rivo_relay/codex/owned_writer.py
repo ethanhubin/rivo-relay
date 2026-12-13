@@ -135,28 +135,37 @@ class _ProcessSocket:
                     pass
             # A parent may exit before its command children. Its private process
             # group remains the cleanup boundary even after the parent exits.
-            for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                self._stop_group()
+            except PermissionError:
+                # A group can disappear between signalling and collecting
+                # the child. Only ESRCH *and* confirmed parent exit suffice.
+                if p.poll() is None:
+                    raise
                 try:
-                    os.killpg(p.pid, sig)
+                    os.killpg(p.pid, 0)
                 except ProcessLookupError:
-                    break
-                deadline = time.monotonic() + 3
-                while time.monotonic() < deadline:
-                    p.poll()
-                    try:
-                        os.killpg(p.pid, 0)
-                    except ProcessLookupError:
-                        break
-                    time.sleep(.05)
+                    pass
                 else:
-                    continue
-                break
+                    raise
             try:
                 p.wait(timeout=3)
             except subprocess.TimeoutExpired as error:
                 raise CodexError('会话 writer 尚未退出', code='writer_still_held', http_status=409) from error
             self._finished = True
 
+    def _stop_group(self):
+        p = self.process
+        try:
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                os.killpg(p.pid, sig)
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    p.poll()
+                    os.killpg(p.pid, 0)
+                    time.sleep(.05)
+        except ProcessLookupError:
+            return
 
 
 class OwnedWriter(NativeConnection):
@@ -720,7 +729,18 @@ class SessionWriters:
         self.on_event(forwarded)
 
     def _close_writer(self, writer):
-        writer.close()
+        try:
+            writer.close()
+        except PermissionError:
+            # EOF may race a denied process-group cleanup. Retire only a
+            # proven dead child, never discard a live writer or imply unlock.
+            process = getattr(writer, 'process', None)
+            if process is not None and process.poll() is not None:
+                self._retire_writer(writer)
+            raise
+        self._retire_writer(writer)
+
+    def _retire_writer(self, writer):
         # Explicit retirement also covers failed acquisition, auxiliary RPCs,
         # and close() stopping the dispatcher before its EOF is delivered.
         self._event(writer, {'method': 'relay/nativeDisconnected', 'params': {},

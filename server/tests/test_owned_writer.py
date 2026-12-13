@@ -6,7 +6,7 @@ import os
 import signal
 import subprocess
 import sys
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from rivo_relay.codex.connection import CodexError, NativeConnection
 from rivo_relay.codex.history import NativeHistoryAdapter
 from rivo_relay.codex.owned_writer import OwnedWriter, SessionWriters
@@ -426,6 +426,17 @@ class OwnedRoutingTests(unittest.TestCase):
         self.assertEqual(2, len(self.created))
         self.assertIn('b', service._joined)
 
+    def test_denied_cleanup_retires_only_an_exited_writer(self):
+        for tid, exit_code in [('dead', 0), ('live', None)]:
+            self.pool.request('thread/resume', {'threadId': tid})
+            writer = self.created[-1]
+            writer.process = Mock()
+            writer.process.poll.return_value = exit_code
+            with patch.object(writer, 'close', side_effect=PermissionError(1, 'denied')):
+                with self.assertRaises(PermissionError):
+                    self.pool.release(tid, writer)
+            self.assertEqual(exit_code is None, self.pool.owns(tid))
+
     def test_release_fails_if_actual_lock_remains(self):
         self.pool.request('thread/resume', {'threadId': 'a'})
         self.busy.return_value = True
@@ -454,6 +465,32 @@ class OwnedRoutingTests(unittest.TestCase):
         self.assertFalse(self.created[1].closed)
 
 class ProcessCleanupTests(unittest.TestCase):
+    def test_denied_group_signal_requires_group_absence_and_parent_exit(self):
+        from rivo_relay.codex.owned_writer import _ProcessSocket
+        for exit_code, probe, succeeds in [(0, ProcessLookupError(), True), (0, PermissionError(), False),
+                                           (0, None, False), (None, ProcessLookupError(), False)]:
+            process = Mock(pid=1234)
+            process.poll.return_value = exit_code
+            with patch('os.set_blocking'), patch('os.killpg', side_effect=[PermissionError(), probe]) as signal_group:
+                transport = _ProcessSocket(process)
+                if succeeds:
+                    transport.close()
+                    self.assertTrue(transport._finished)
+                    signal_group.assert_called_with(1234, 0)
+                else:
+                    with self.assertRaises(PermissionError):
+                        transport.close()
+                    self.assertFalse(transport._finished)
+
+    def test_close_permission_error_still_stops_dispatch(self):
+        connection = NativeConnection()
+        connection._socket = Mock()
+        connection._socket.close.side_effect = PermissionError(1, 'denied')
+        with self.assertRaises(PermissionError):
+            connection.close()
+        self.assertFalse(connection._dispatcher.is_alive())
+
+
     def test_stalled_partial_write_closes_transport_instead_of_reusing_line(self):
         from rivo_relay.codex.owned_writer import _ProcessSocket
         process = subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()'],

@@ -484,12 +484,54 @@ class ApiTests(RelayHTTPFixture, unittest.TestCase):
         for query in ('?offset=2', '?offset=nope', '?limit=NaN', '?limit=0'):
             self.assertEqual(400, self.request('GET', path + query, token=self.token)[0])
 
+    def test_local_release_permission_denial_has_a_terminal_receipt(self):
+        from relay_test_support.native import FakeNative
+        native = FakeNative()
+        native.owns_writer = lambda _: True
+        native.release_writer = Mock(side_effect=PermissionError(1, 'denied', '/private/test-only-path'))
+        service = CodexService(connection=native)
+        self.native.preview_handoff = service.preview_handoff
+        self.native.handoff = service.handoff
+        path = '/v1/threads/thread-1/ownership'
+        _, preview, _ = self.request('GET', path + '?operation=release', token=self.token)
+        body = {'submissionId': 'denied-release', 'operation': 'release', 'ticket': preview['ticket']}
+        for method, url, payload in [('POST', path, body), ('GET', '/v1/submissions/denied-release', None),
+                                     ('POST', path, body)]:
+            status, result, _ = self.request(method, url, payload, token=self.token)
+            self.assertEqual(200, status)
+            self.assertEqual('failed', result['status'])
+            self.assertEqual('handoff_release_failed', result['errorCode'])
+            self.assertIsNone(result.get('receipt'))
+            self.assertNotIn('test-only-path', json.dumps(result))
+        native.release_writer.assert_called_once()
+        state = service.observations_for('thread-1')[('ownership', '')]
+        self.assertTrue(state['released'])
+        self.assertEqual('failed', state['releaseState'])
+
+    def test_local_release_timeout_does_not_claim_definitive_rejection(self):
+        from relay_test_support.native import FakeNative
+        native = FakeNative()
+        native.owns_writer = lambda _: True
+        native.release_writer = Mock(side_effect=TimeoutError('unknown outcome'))
+        service = CodexService(connection=native)
+        self.native.preview_handoff = service.preview_handoff
+        self.native.handoff = service.handoff
+        path = '/v1/threads/thread-1/ownership'
+        _, preview, _ = self.request('GET', path + '?operation=release', token=self.token)
+        body = {'submissionId': 'timeout-release', 'operation': 'release', 'ticket': preview['ticket']}
+        for _ in range(2):
+            _, result, _ = self.request('POST', path, body, token=self.token)
+            self.assertEqual('unknown', result['status'])
+        native.release_writer.assert_called_once()
+
     def test_handoff_preview_auth_binding_and_post_are_idempotent(self):
         previews, writes = [], []
         def preview(thread, action, owner):
             previews.append((thread, action, owner))
             return {"ticket": "fixture-ticket", "requiresConfirmation": True, "affectedThreads": []}
         def handoff(thread, action, **kwargs):
+            from rivo_relay.submission_dispatch import creation_phase
+            creation_phase(thread, 'dispatching')
             writes.append((thread, action, kwargs))
             return {"threadId": thread, "released": True, "releaseScope": "relay-subscription"}
         self.native.preview_handoff = preview

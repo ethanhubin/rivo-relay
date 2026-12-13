@@ -105,22 +105,32 @@ private fun ConnectedApp(node: NodeRuntime, error: String?, setError: (String?) 
     }
     var todoAttachment by remember { mutableStateOf<String?>(null) }
     var handoffPrompt by remember { mutableStateOf<Triple<String, String, JSONObject>?>(null) }
-    var handoffLoading by remember { mutableStateOf(false) }
+    var previewingThreads by remember { mutableStateOf(emptySet<String>()) }
+    val handoffLoading = route == "chat" && threadId in previewingThreads
+    fun affectedThreads(preview: JSONObject): Set<String> {
+        val ids = preview.optJSONArray("affectedThreadIds") ?: return emptySet()
+        return List(ids.length()) { ids.getString(it) }.toSet()
+    }
     fun executeHandoff(id: String, operation: String, preview: JSONObject, confirmed: Boolean) {
         if (!canOperateRuntime("session.ownership")) return
-        if (route != "chat" || threadId != id || (operation != "takeover" && node.session.state.value.stale) || node.network.value == null || node.session.state.value.id != id || node.submissions.state.value.pending != null || node.submissions.state.value.busy) return
+        if (route != "chat" || threadId != id || (operation != "takeover" && node.session.state.value.stale) || node.network.value == null || node.session.state.value.id != id || node.submissions.state.value.forThread(id) != null) return
+        val affected = affectedThreads(preview)
+        if (affected.any { node.submissions.state.value.forThread(it) != null }) {
+            setError("关联会话仍有操作待核对，请稍后重试。")
+            return
+        }
         node.submissions.submit("/v1/threads/${encoded(id)}/ownership",
             JSONObject().put("operation", operation).put("ticket", preview.getString("ticket")).put("confirmed", confirmed).apply {
                 preview.optJSONObject("workspaceRebind")?.string("path")?.takeIf(String::isNotBlank)?.let { put("rebindWorkspace", it) }
             },
-            when (operation) { "takeover" -> "强制接管"; "resume" -> "恢复操作"; else -> "主动释放" }) { node.session.refresh() }
+            when (operation) { "takeover" -> "强制接管"; "resume" -> "恢复操作"; else -> "主动释放" }, affectedThreads = affected) { if (threadId == id) node.session.refresh() }
     }
     fun requestHandoff(operation: String) {
         if (!canOperateRuntime("session.ownership")) return
         val id = threadId ?: return
         val current = node.session.state.value
-        if (route != "chat" || current.id != id || (operation != "takeover" && current.stale) || node.network.value == null || handoffLoading || node.submissions.state.value.busy || node.submissions.state.value.pending != null) return
-        handoffLoading = true
+        if (route != "chat" || current.id != id || (operation != "takeover" && current.stale) || node.network.value == null || id in previewingThreads || node.submissions.state.value.forThread(id) != null) return
+        previewingThreads += id
         handoffScope.launch {
             try {
                 val preview = kotlinx.coroutines.withTimeout(30000) { node.api.call("/v1/threads/${encoded(id)}/ownership?operation=$operation") }
@@ -131,7 +141,7 @@ private fun ConnectedApp(node: NodeRuntime, error: String?, setError: (String?) 
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException && e !is kotlinx.coroutines.TimeoutCancellationException) throw e
                 if (route == "chat" && threadId == id) setError(if (e is ApiException) e.message else node.api.describeFailure(e))
-            } finally { handoffLoading = false }
+            } finally { previewingThreads -= id }
         }
     }
     fun openPending(project: ProjectSummary, resumeId: String? = null) {
@@ -164,22 +174,22 @@ private fun ConnectedApp(node: NodeRuntime, error: String?, setError: (String?) 
     val network = transportNetwork.takeIf { recovery == RecoveryState.CONNECTED }
     val todos by node.todos.state.collectAsStateWithLifecycle()
     val submission by node.submissions.state.collectAsStateWithLifecycle()
-    var announcedPendingId by remember(node) { mutableStateOf<String?>(null) }
-    var recoveryToast by remember(node) { mutableStateOf<String?>(null) }
-    LaunchedEffect(submission.pending?.id, submission.busy) {
-        val pending = submission.pending
-        if (pending == null) {
-            announcedPendingId = null
-            recoveryToast = null
-        } else if (!submission.busy && announcedPendingId != pending.id) {
-            announcedPendingId = pending.id
-            recoveryToast = "${node.connection.name}：正在自动恢复“${pending.label}”的发送状态，请稍候。"
-        }
+    val activeSubmission = when (route) {
+        "chat" -> submission.forThread(threadId)
+        "new" -> submission.forDraft(pendingId) ?: submission.forThread(createdThread)
+        else -> null
+    }
+    val sending = activeSubmission != null && activeSubmission.id in submission.sending
+    var recoveryToast by remember(node, activeSubmission?.id) { mutableStateOf<String?>(null) }
+    LaunchedEffect(activeSubmission?.id, sending) {
+        if (activeSubmission != null && !sending)
+            recoveryToast = "正在核对“${activeSubmission.label}”的结果，其他会话可正常使用。"
     }
     val owner = LocalLifecycleOwner.current
-    val writable = network != null && !submission.busy && submission.pending == null && !handoffLoading
-    val projectsWritable = writable && catalog.projectsFresh
-    val threadsWritable = writable && catalog.threadsFresh
+    val writable = network != null && activeSubmission == null && !handoffLoading
+    val projectSubmission = submission.forPath("/v1/projects")
+    val projectsWritable = network != null && projectSubmission == null && catalog.projectsFresh
+    val threadsWritable = network != null && catalog.threadsFresh
     val visiblePending = listedPending.filter { it.projectId == catalog.selectedProject?.id }
     // Use only the pinned IDs as the effect key: periodic timestamp refreshes retain tracker baselines.
     val pinnedThreads = pinnedThreadsToObserve(catalog)
@@ -225,7 +235,7 @@ private fun ConnectedApp(node: NodeRuntime, error: String?, setError: (String?) 
             threadId = parent
             return
         }
-        if (route == "new" && !submission.busy && submission.pending == null) pendingId?.let { id ->
+        if (route == "new" && activeSubmission == null) pendingId?.let { id ->
             val captured = node.conversations.captureDraftAsync("pending:$id")
             handoffScope.launch {
                 try {
@@ -300,7 +310,7 @@ private fun ConnectedApp(node: NodeRuntime, error: String?, setError: (String?) 
                     resolveConnection = settingsConnection, setNodeConnectionMode = setNodeConnectionMode,
                     savedNodes = savedNodes,
                     activeNode = node,
-                    onAddNode = { setError(null); addNode = true }, canAddNode = !submission.busy && !handoffLoading)
+                    onAddNode = { setError(null); addNode = true }, canAddNode = submission.sending.isEmpty() && previewingThreads.isEmpty())
                 "projects" -> ProjectsScreen(catalog.projects, node.connection.name, catalog.loading, { project -> node.catalog.project(project); route = "sessions"; setError(null) },
                     { route = "settings"; setError(null) }, { node.catalog.refreshProjects() }, { if (node.capabilities.allows("project.create") && node.catalog.state.value.projectsFresh) addProject = true },
                     usage = catalog.usage, usageLoading = catalog.usageLoading, usageError = catalog.usageError,
@@ -314,8 +324,8 @@ private fun ConnectedApp(node: NodeRuntime, error: String?, setError: (String?) 
                     },
                     // A stalled request must not trap the user on this node; pending IDs are stored per node.
                     onSelectNode = selectNode,
-                    onAddNode = { setError(null); addNode = true }, canAddNode = !submission.busy && !handoffLoading)
-                "sessions" -> SessionsScreen(catalog.selectedProject?.name ?: "会话", catalog.threads.filterNot { thread -> visiblePending.any { node.conversations.pendingThreadId(it.id) == thread.id } }, catalog.loading, writable && node.capabilities.allows("session.create") && catalog.selectedProject != null && catalog.selectedProject?.id != "__rivo_recent__",
+                    onAddNode = { setError(null); addNode = true }, canAddNode = submission.sending.isEmpty() && previewingThreads.isEmpty())
+                "sessions" -> SessionsScreen(catalog.selectedProject?.name ?: "会话", catalog.threads.filterNot { thread -> visiblePending.any { node.conversations.pendingThreadId(it.id) == thread.id } }, catalog.loading, writable && submission.forDraft(null) == null && node.capabilities.allows("session.create") && catalog.selectedProject != null && catalog.selectedProject?.id != "__rivo_recent__",
                     ::back, { openChat(it.id, "sessions") }, { if (writable) node.catalog.state.value.selectedProject?.let { openPending(it) } }, { node.catalog.refreshThreads(force = true) },
                     loadDraftText = { id -> node.conversations.loadDraft(id).text },
                     canManageThreads = threadsWritable, showCreate = catalog.selectedProject?.id != "__rivo_recent__", catalogComplete = catalog.threadsComplete,
@@ -331,8 +341,16 @@ private fun ConnectedApp(node: NodeRuntime, error: String?, setError: (String?) 
                     }, unreadThreadIds = catalog.unreadThreadIds, usage = catalog.usage, usageLoading = catalog.usageLoading,
                     usageError = catalog.usageError, onRefreshUsage = { node.catalog.refreshUsage(true) }, projectKey = catalog.selectedProject?.id.orEmpty(),
                     pendingConversations = visiblePending, canDiscardPending = writable,
+                    threadBlocked = { submission.forThread(it) != null },
+                    draftBlocked = { submission.forDraft(it) != null || submission.forThread(node.conversations.pendingThreadId(it)) != null },
                     onResumePending = { id -> node.catalog.state.value.selectedProject?.takeIf { selected -> visiblePending.any { it.id == id && it.projectId == selected.id } }?.let { openPending(it, id) } },
-                    onDiscardPending = { id ->
+                    onDiscardPending = discard@{ id ->
+                        val state = node.submissions.state.value
+                        if (state.forDraft(id) != null || state.forThread(node.conversations.pendingThreadId(id)) != null ||
+                            node.conversations.pendingHasUnresolvedSubmission(id)) {
+                            setError("此草稿仍有操作待核对，暂时无法删除。")
+                            return@discard
+                        }
                         handoffScope.launch { try {
                             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { node.conversations.finishPending(id) }
                             node.session.pendingMessagesFor("pending:$id").forEach { message ->
@@ -347,7 +365,7 @@ private fun ConnectedApp(node: NodeRuntime, error: String?, setError: (String?) 
                     val draftKey = "pending:$localId"
                     val generation = pendingGeneration
                     val pendingMessages = (node.session.pendingMessagesFor(draftKey) + createdThread?.let(node.session::pendingMessagesFor).orEmpty()).distinctBy { it.clientId }
-                    ChatScreen(SessionState(id = draftKey, pendingMessages = pendingMessages, overlayRevision = session.overlayRevision), submission.busy, submission.pending != null || network == null || handoffLoading, catalog.models,
+                    ChatScreen(SessionState(id = draftKey, pendingMessages = pendingMessages, overlayRevision = session.overlayRevision), sending, !writable, catalog.models,
                         onBack = ::back, onDismissFailedMessage = { node.session.dismissFailedMessage(it) }, onSend = { _, _, _, _ -> }, onStop = {}, onRespond = { _, _ -> },
                         onRefresh = {}, onLoadModels = node.catalog::loadModels, onEarlier = {},
                         readFile = { path -> node.api.readFile(path) },
@@ -408,7 +426,7 @@ private fun ConnectedApp(node: NodeRuntime, error: String?, setError: (String?) 
                             fun finishGoal(id: String) {
                                 val continuation = node.conversations.pendingGoalContinuation(localId) ?: return
                                 val action = JSONObject(continuation.getString("goalAction"))
-                                node.submissions.submit("/v1/threads/${encoded(id)}/goal", action, "启用新会话目标",
+                                node.submissions.submit("/v1/threads/${encoded(id)}/goal", action, "启用新会话目标", draftId = localId,
                                     beforeSend = { pending ->
                                         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                                             node.conversations.checkpointPendingSubmission(localId, pending.id, "finishGoal", action.toString())
@@ -424,7 +442,7 @@ private fun ConnectedApp(node: NodeRuntime, error: String?, setError: (String?) 
                                     return
                                 }
                                 node.submissions.submit("/v1/threads/${encoded(id)}/turns", body, "发送任务",
-                                    submissionId = sendId,
+                                    submissionId = sendId, draftId = localId,
                                     prepared = { pending ->
                                         clearPreviousCreate()
                                         node.session.beginSubmission(id, pending.id, input)
@@ -451,7 +469,7 @@ private fun ConnectedApp(node: NodeRuntime, error: String?, setError: (String?) 
                             else {
                                 val create = allowedSettings(permissions).apply { remove("goal") }.put("projectId", project.id)
                                 pendingRef?.let { create.put("worktreeRef", it) }
-                                node.submissions.submit("/v1/threads", create, "新建会话",
+                                node.submissions.submit("/v1/threads", create, "新建会话", draftId = localId,
                                     prepared = { pending ->
                                         clearPreviousCreate()
                                         node.session.beginSubmission(draftKey, pending.id, input, "create", sendId)
@@ -474,7 +492,7 @@ private fun ConnectedApp(node: NodeRuntime, error: String?, setError: (String?) 
                             }
                         })
                 }
-                "chat" -> ChatScreen(session.takeIf { it.id == threadId }?.let { if (network == null) it.transition(SessionSyncEvent.RouteUnavailable) else it } ?: SessionState(id = threadId, synchronization = SessionSynchronization.opening()), submission.busy, submission.pending != null || handoffLoading || network == null, catalog.models, ::back,
+                "chat" -> ChatScreen(session.takeIf { it.id == threadId }?.let { if (network == null) it.transition(SessionSyncEvent.RouteUnavailable) else it } ?: SessionState(id = threadId, synchronization = SessionSynchronization.opening()), sending, !writable, catalog.models, ::back,
                     onOpenAgent = { child ->
                         threadId?.takeIf { it != child }?.let { parent ->
                             agentParents = agentParents + parent
@@ -485,7 +503,7 @@ private fun ConnectedApp(node: NodeRuntime, error: String?, setError: (String?) 
                     },
                     onFork = { turn, ref ->
                         val id = threadId
-                        if (id != null && writable && !session.stale && !submission.busy && submission.pending == null) {
+                        if (id != null && writable && !session.stale) {
                             val body = JSONObject().put("lastTurnId", turn)
                             ref?.let { body.put("worktreeRef", it) }
                             node.submissions.submit("/v1/threads/${encoded(id)}/fork", body, "分叉会话") { receipt ->
@@ -497,8 +515,8 @@ private fun ConnectedApp(node: NodeRuntime, error: String?, setError: (String?) 
                     takeoverBlockedReason = when {
                         network == null -> "网络不可用，请恢复节点连接后接管"
                         handoffLoading -> "正在核验接管条件，请稍候"
-                        submission.busy -> "正在提交操作，请等待结果后接管"
-                        submission.pending != null -> "上一操作结果待核对，请先完成核对再接管"
+                        sending -> "正在提交操作，请等待结果后接管"
+                        activeSubmission != null -> "上一操作结果待核对，请先完成核对再接管"
                         else -> null
                     },
                     defaultSettings = defaultSettings, onSaveDefaults = ::saveDefaults, onForwardLink = ::forwardLink, draftReloadKey = draftReloadKey,
@@ -561,7 +579,7 @@ private fun ConnectedApp(node: NodeRuntime, error: String?, setError: (String?) 
                     }, onRespond = { request, response ->
                         val current = node.session.state.value
                         if (canOperateRuntime("interaction.respond") && writable && !current.stale && (current.control().canOperate || request.interaction?.kind == "questions" || request.method.endsWith("requestUserInput")) && current.id == threadId && current.snapshot?.id == threadId && current.snapshot?.requests?.any { it.samePendingIdentity(request) } == true) {
-                            node.submissions.submit(if (request.interaction != null) "/v1/interactions/respond" else "/v1/requests/respond", request.interaction?.identity?.responseBody(response) ?: JSONObject().put("key", request.key).put("response", response), "回应请求") { node.session.refresh() }
+                            node.submissions.submit(if (request.interaction != null) "/v1/interactions/respond" else "/v1/requests/respond", request.interaction?.identity?.responseBody(response) ?: JSONObject().put("key", request.key).put("response", response), "回应请求", targetThread = threadId) { node.session.refresh() }
                         }
                     }, onRefresh = node.session::refresh, onLoadModels = { node.catalog.loadModels() }, onEarlier = node.session::loadEarlier,
                     predictMessage = { id, turn -> node.api.call("/v1/threads/${encoded(id)}/prediction", "POST", JSONObject().put("expectedTurnId", turn), background = true) },
@@ -576,7 +594,7 @@ private fun ConnectedApp(node: NodeRuntime, error: String?, setError: (String?) 
                     readTool = { path -> node.api.call(path) }, submitTool = submitTool@{ path, body, accepted ->
                         if (!writable || !node.session.state.value.control().canOperate) return@submitTool
                         val targetThreadId = threadId
-                        node.submissions.submit(path, body, "更新会话") { receipt ->
+                        node.submissions.submit(path, body, "更新会话", targetThread = targetThreadId) { receipt ->
                             targetThreadId?.let { node.notifications.watch(it, requestPermission = true, turnId = receipt.string("turnId")) }
                             if (threadId == targetThreadId && route == "chat") { accepted(); node.session.refresh() }
                             node.catalog.refreshChangedThreads()
@@ -628,16 +646,21 @@ private fun ConnectedApp(node: NodeRuntime, error: String?, setError: (String?) 
                     })
                 "todos" -> if (compatibility?.supports("todos") == false) {
                     Text("此节点不支持待办，请升级节点。普通聊天仍可使用。", Modifier.padding(24.dp))
-                } else TodosScreen(todos, catalog.projects.filterNot { it.id == "__rivo_recent__" }, projectsWritable && node.capabilities.allows("todo.dispatch"), node.catalog::threadsFor,
+                } else TodosScreen(todos, catalog.projects.filterNot { it.id == "__rivo_recent__" }, network != null && catalog.projectsFresh && node.capabilities.allows("todo.dispatch"), node.catalog::threadsFor,
                     node.todos::save, node.todos::toggle, node.todos::delete,
                     onDispatch = dispatch@{ todo, projectId, selectedThread, accepted ->
                         if (!node.capabilities.allows("todo.dispatch") || !node.catalog.state.value.projectsFresh) return@dispatch
+                        val state = node.submissions.state.value
+                        if (state.forThread(selectedThread) != null || state.forPath("/v1/todos/${encoded(todo.id)}/dispatch") != null) {
+                            setError("此待办或目标会话仍有操作待核对，请稍后重试。")
+                            return@dispatch
+                        }
                         val body = JSONObject().put("projectId", projectId); selectedThread?.let { body.put("threadId", it) }
                         node.todos.prepareDispatch(todo.id) { fresh ->
-                            node.submissions.submit("/v1/todos/${encoded(fresh.id)}/dispatch", body, "交付待办",
+                            node.submissions.submit("/v1/todos/${encoded(fresh.id)}/dispatch", body, "交付待办", targetThread = selectedThread,
                                 prepareBody = { request -> stageTodoAttachments(context, node.api, fresh, request) }) { receipt ->
                                 accepted(); val id = receipt.string("threadId")
-                                if (id.isNotBlank()) { node.notifications.watch(id, requestPermission = true, turnId = receipt.string("turnId")); openChat(id, "todos") }
+                                if (id.isNotBlank()) { node.notifications.watch(id, requestPermission = true, turnId = receipt.string("turnId")); if (route == "todos") openChat(id, "todos") }
                             }
                         }
                     }, onOpenThread = { openChat(it.threadId, "todos") }, onRefresh = { node.todos.refresh(); node.catalog.refreshProjects() },
@@ -648,7 +671,7 @@ private fun ConnectedApp(node: NodeRuntime, error: String?, setError: (String?) 
             }
         }
         val cached = network != null && catalogCacheNoticeVisible(route, catalog, true)
-        val resultNotice = submission.notice.takeIf { submission.pending == null }
+        val resultNotice = submission.notice
         val toastMessage = currentError?.let { "${node.connection.name}：$it" }
             ?: recoveryToast
             ?: resultNotice
@@ -697,7 +720,7 @@ private fun ConnectedApp(node: NodeRuntime, error: String?, setError: (String?) 
                 Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), horizontalArrangement = Arrangement.End) {
                     TextButton(onClick = { handoffPrompt = null }) { Text("取消") }
                     TextButton(onClick = { handoffPrompt = null; executeHandoff(id, operation, preview, true) },
-                        enabled = network != null && !submission.busy && submission.pending == null, modifier = Modifier.testTag("confirm_shared_handoff")) { Text(if (operation == "takeover") "结束进程并接管" else "结束进程并释放") }
+                        enabled = network != null && submission.forThread(id) == null && affectedThreads(preview).none { submission.forThread(it) != null }, modifier = Modifier.testTag("confirm_shared_handoff")) { Text(if (operation == "takeover") "结束进程并接管" else "结束进程并释放") }
                 }
             }
         }
@@ -719,7 +742,7 @@ private fun ConnectedApp(node: NodeRuntime, error: String?, setError: (String?) 
 }
     if (addProject && node.capabilities.allows("project.create") && node.capabilities.allows("project.browse")) ProjectDirectoryDialog(
         readDirectory = { path -> node.api.call("/v1/project-directories?path=" + encoded(path)) }, writable = projectsWritable,
-        submissionError = error ?: submission.notice, nodeName = node.connection.name, busy = submission.busy,
+        submissionError = error ?: submission.notice, nodeName = node.connection.name, busy = projectSubmission?.id in submission.sending,
         onDismiss = { addProject = false }, onAdd = { path, folderName ->
             val body = JSONObject().put("path", path).put("trustConfirmed", true); folderName?.let { body.put("folderName", it) }
             if (node.catalog.state.value.projectsFresh) node.submissions.submit("/v1/projects", body, "添加项目") { addProject = false }

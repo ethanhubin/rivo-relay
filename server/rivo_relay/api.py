@@ -545,6 +545,7 @@ class Handler(BaseHTTPRequestHandler):
             message = {
                 'handoff_process_unverified': '无法核验持锁进程身份，请检查节点上的 Codex 进程',
                 'handoff_changed': '接管进程、会话锁或确认凭据已变化，请重新发起接管',
+                'handoff_release_failed': '系统拒绝清理会话进程或检查写锁，请刷新会话状态',
                 'writer_still_held': '会话写锁仍被占用，请在原客户端释放后重试',
                 'workspace_unavailable': '原工作目录不可用，且无法确认可恢复的项目目录',
                 'workspace_rebind_confirmation_required': '工作目录已变化，请重新接管并确认恢复到原项目目录',

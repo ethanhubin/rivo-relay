@@ -70,6 +70,7 @@ fun SessionsScreen(projectName: String, threads: List<ThreadSummary>, loading: B
     pendingConversations: List<PendingConversation> = emptyList(), canDiscardPending: Boolean = true,
     onResumePending: (String) -> Unit = {}, onDiscardPending: (String) -> Unit = {},
     canManageThreads: Boolean = canCreate, showCreate: Boolean = true, catalogComplete: Boolean = true,
+    threadBlocked: (String) -> Boolean = { false }, draftBlocked: (String) -> Boolean = { false },
     loadDraftText: suspend (String) -> String = { "" }) {
     val capabilities = dev.rivo.relay.data.LocalRuntimeCapabilities.current
     var deleteIds by remember(projectKey, archived) { mutableStateOf<Set<String>?>(null) }
@@ -103,7 +104,7 @@ fun SessionsScreen(projectName: String, threads: List<ThreadSummary>, loading: B
     val selected = remember(shown, selectedIds) { shown.filter { it.id in selectedIds } }
     deleteIds?.let { ids ->
         val targets = threads.filter { it.id in ids }
-        val allowed = canManageThreads && targets.size == ids.size && targets.all(::canDeleteThread)
+        val allowed = canManageThreads && ids.none(threadBlocked) && targets.size == ids.size && targets.all(::canDeleteThread)
         AlertDialog(onDismissRequest = { deleteIds = null }, title = { Text("永久删除会话？") },
             text = { Text("将永久删除所选 ${ids.size} 个会话及其派生子会话，无法恢复。") },
             confirmButton = { TextButton(enabled = allowed, onClick = {
@@ -146,17 +147,18 @@ fun SessionsScreen(projectName: String, threads: List<ThreadSummary>, loading: B
                     Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text("已选择 ${selected.size} 项", Modifier.weight(1f).padding(start = 8.dp), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                        val canChangeSelection = canManageThreads && selected.isNotEmpty() && selectedIds.none(threadBlocked)
                         val singleSelected = selected.singleOrNull()
                         if (!archived && singleSelected != null && capabilities.allows("session.pin")) TextButton(onClick = {
                             onPin(singleSelected, !singleSelected.pinned)
                             selectedIds = emptySet()
-                        }, enabled = true, modifier = Modifier.testTag("pin_session"),
+                        }, enabled = canChangeSelection, modifier = Modifier.testTag("pin_session"),
                             contentPadding = PaddingValues(horizontal = 6.dp)) { Text(if (singleSelected.pinned) "取消置顶" else "置顶") }
                         if (onArchive != null && capabilities.allows("session.archive")) TextButton(onClick = { onArchive(selected, !archived); selectedIds = emptySet() },
-                            enabled = canManageThreads && selected.isNotEmpty(), modifier = Modifier.testTag("archive_sessions"),
+                            enabled = canChangeSelection, modifier = Modifier.testTag("archive_sessions"),
                             contentPadding = PaddingValues(horizontal = 6.dp)) { Text(if (archived) "恢复" else "归档") }
                         if (onDelete != null && capabilities.allows("session.delete")) TextButton(onClick = { deleteIds = selectedIds.toSet() },
-                            enabled = canManageThreads && selected.isNotEmpty() && selected.all(::canDeleteThread),
+                            enabled = canChangeSelection && selected.all(::canDeleteThread),
                             modifier = Modifier.testTag("delete_sessions"), contentPadding = PaddingValues(horizontal = 6.dp)) { Text("删除", color = MaterialTheme.colorScheme.error) }
                         TextButton(onClick = { selectedIds = emptySet() }, contentPadding = PaddingValues(horizontal = 6.dp)) { Text("取消") }
                     }
@@ -175,7 +177,7 @@ fun SessionsScreen(projectName: String, threads: List<ThreadSummary>, loading: B
                                     Text(if (pending.firstTurnSent) "任务已发送 · 目标待设置" else "待发送", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                                     Text(pendingPreview(pending), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyLarge)
                                 }
-                                TextButton(onClick = { confirmDiscardId = pending.id }, enabled = canDiscardPending,
+                                TextButton(onClick = { confirmDiscardId = pending.id }, enabled = canDiscardPending && !draftBlocked(pending.id),
                                     modifier = Modifier.testTag("delete_pending_conversation_${pending.id}"), contentPadding = PaddingValues(horizontal = 8.dp)) { Text("删除") }
                             }
                         }
@@ -252,7 +254,7 @@ fun SessionsScreen(projectName: String, threads: List<ThreadSummary>, loading: B
     }
     pendingConversations.firstOrNull { it.id == confirmDiscardId }?.let { pending -> AlertDialog(onDismissRequest = { confirmDiscardId = null },
         title = { dev.rivo.relay.ui.chat.ThemedTextContextMenu { Text("删除待发送草稿？") } }, text = { dev.rivo.relay.ui.chat.ThemedTextContextMenu { Text(if (pending.firstTurnSent) "放弃尚未完成的目标设置。首条任务已发送，删除此记录不会停止任务；原生会话会保留。" else "这会删除手机保存的文字、附件和目标草稿，已经创建的原生会话会保留。") } },
-        confirmButton = { TextButton(onClick = { confirmDiscardId = null; onDiscardPending(pending.id) }, enabled = canDiscardPending,
+        confirmButton = { TextButton(onClick = { confirmDiscardId = null; onDiscardPending(pending.id) }, enabled = canDiscardPending && !draftBlocked(pending.id),
             modifier = Modifier.testTag("confirm_delete_pending_conversation")) { Text("删除") } },
         dismissButton = { TextButton(onClick = { confirmDiscardId = null }) { Text("取消") } }) }
 }

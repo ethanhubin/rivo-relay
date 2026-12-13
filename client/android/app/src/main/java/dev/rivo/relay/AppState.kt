@@ -83,7 +83,7 @@ class NodeRuntime(connection: NodeConnection, private val scope: CoroutineScope,
     fun reconcilePendingReceipts() {
         if (pendingRecoveryJob?.isActive == true) return
         // The coordinator owns its callback and durable ID; do not resolve only
-        // the draft checkpoint and leave its global submission lock behind.
+        // the draft checkpoint and leave its submission record behind.
         submissions.reconcile()
         // Never repeat native mutations; missing receipts are fenced by the node.
         pendingRecoveryJob = scope.launch {
@@ -91,7 +91,7 @@ class NodeRuntime(connection: NodeConnection, private val scope: CoroutineScope,
                 read = { withContext(Dispatchers.IO) { conversations.unresolvedSubmissionIds() } },
                 resolve = recover@{ id ->
                     // The active coordinator owns callbacks and its durable submission lock.
-                    if (id == submissions.state.value.pending?.id) return@recover
+                    if (submissions.state.value.owns(id)) return@recover
                     val checkpoint = conversations.sentDraftCheckpoints()[id]
                     val pendingCheckpoint = withContext(Dispatchers.IO) { conversations.pendingSubmissionCheckpoints()[id] }
                     val needsPendingResolution = pendingCheckpoint != null

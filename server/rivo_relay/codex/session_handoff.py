@@ -7,7 +7,7 @@ one owner preserves the ordering between handoff, queue dispatch and events.
 from __future__ import annotations
 
 from collections import OrderedDict
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import copy
 import logging
 import secrets
@@ -16,6 +16,18 @@ import time
 from ..submission_dispatch import creation_phase
 from ..observability import event, request_id as new_request_id
 from .connection import CodexError
+
+
+@contextmanager
+def _local_release():
+    # A denied local cleanup failed to complete, even if the writer exited
+    # meanwhile. Keep the fence until the next independent ownership check.
+    # Never apply this translation to a sent RPC or a takeover.
+    try:
+        yield
+    except PermissionError as error:
+        raise CodexError('系统拒绝清理会话进程或检查写锁，请刷新会话状态',
+                         code='handoff_release_failed', http_status=409) from error
 
 
 class SessionHandoffMixin:
@@ -127,9 +139,11 @@ class SessionHandoffMixin:
                 except CodexError:
                     pass
             try:
-                self.connection.release_writer(thread_id, connection)
+                with _local_release():
+                    self.connection.release_writer(thread_id, connection)
             except Exception as error:
                 self._observe(thread_id, 'ownership', '', {'released': True, 'releaseState': 'failed', 'releaseError': str(error)})
+                self.on_event({'method': 'relay/ownershipChanged', 'params': {'threadId': thread_id}})
                 raise
             self.interactions.discard_thread(thread_id)
             with self._lock:
@@ -227,9 +241,10 @@ class SessionHandoffMixin:
                     except CodexError:
                         # A wedged RPC must not block the already confirmed process fallback.
                         pass
-            self.writers.terminate(snapshot)
-            if any(self.writers.busy(target) for target in affected):
-                raise CodexError('仍有受影响会话的写锁未释放，请重新预览释放', code='writer_still_held', http_status=409)
+            with _local_release():
+                self.writers.terminate(snapshot)
+                if any(self.writers.busy(target) for target in affected):
+                    raise CodexError('仍有受影响会话的写锁未释放，请重新预览释放', code='writer_still_held', http_status=409)
             # Releasing never needs to restart/resume the daemon. Desktop can acquire now.
             for target in affected:
                 with self._lock:
@@ -299,7 +314,8 @@ class SessionHandoffMixin:
                     raise CodexError('恢复预览已失效，请重新操作', code='handoff_changed', http_status=409)
                 creation_phase(thread_id, 'dispatching')
                 if getattr(self.connection, 'owns_writer', lambda _: False)(thread_id) and not connection.status().get('connected'):
-                    self.connection.release_writer(thread_id, connection)
+                    with _local_release():
+                        self.connection.release_writer(thread_id, connection)
                 self._assert_workspace(thread_id)
                 # Ordinary resume never terminates another writer or starts a turn.
                 try:
