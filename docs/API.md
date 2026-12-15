@@ -234,6 +234,10 @@ branch / sha 最长 500 字符，自定义说明最长 20,000 字符；服务端
 
 两个下载端点返回强 `ETag` 和 `Accept-Ranges: bytes`，支持单个 `bytes=start-end`、`start-` 或 `-suffix` 范围（206 与 `Content-Range`）。无效、多段或不可满足范围返回 416，并带 `Content-Range: bytes */size` 与 ETag。`If-Range` 与当前强 ETag 不同则返回完整 200，客户端必须重新写入；每个原生块核对文件版本，中途变化会中止连接。Android 的部分缓存按节点地址和凭据隔离，只有同一强 ETag 可以追加，完成缓存也先验证；公开 URL 使用独立客户端，不携带节点令牌。已发布缓存使用不可变路径，避免播放或系统分享期间重试下载使路径失效。
 
+原生文件下载在发送响应头前有 105 秒的准备时间。若计算摘要期间文件变化，节点等待 250 毫秒，重新检查文件类型并计算摘要一次。再次变化返回 409 `file_changed`。发送响应头后若传输中断，节点关闭连接，在 `node_request_finished` 中记为 `transfer_interrupted`，保留原响应状态和脱敏错误码。
+
+Android 缓存节点文件或媒体时，若已知总长度且响应带强 ETag，读取响应体中断后最多自动重试一次。未收到任何字节时从头下载，已有部分数据时按上述规则续传。公开链接、用户取消、写入手机失败和 HTTP 错误不触发这次重试。
+
 文件上传及聊天图片暂存统一写入原生节点的 `<codexHome>/rivo-relay-attachments/<项目路径 SHA-256>/<随机目录>/`，会话 cwd 仅用于计算隔离目录，不在项目或工作树内创建文件。存储根通过原生节点身份获取，不能获取时上传失败，不回退到项目目录或 Relay 所在机器。上传返回节点文件引用；不会直接发送给模型，调用方在后续 turns/queue 中加入该 mention。上传不使用 submissionId；丢失响应后重传会产生另一份文件。上传和下载共享有界传输槽，繁忙返回 429。
 
 项目级附件使用已认证节点的 `project/read` 获取准确项目根作为隔离标识，再复用同一原生 FS 上传与分块清理流程。待发送工作树尚未创建时，附件先保存在专用存储的来源项目命名空间，最终以绝对节点路径 mention 引用；不会复制到不存在的工作树或提前创建空会话。既有 `.rivo-attachments` 文件及历史绝对路径引用继续可用，不自动移动或删除旧附件。
@@ -292,7 +296,7 @@ event: reset
 data: {}
 ```
 
-普通事件为 `event: native`、`data: {"method":"turn/started","params":{…}}`；其中也会包含 `relay/submission`、`relay/todos` 等 Relay 通知。撤销发 `event: revoked` 后关闭，空闲约 15 秒发注释 heartbeat。cursor 可能只附在一个批次的最后事件；重连允许重复到达，客户端按原生 ID 合并。
+普通事件为 `event: native`、`data: {"method":"turn/started","params":{…}}`，也会包含 `relay/submission`、`relay/todos` 等 Relay 通知。撤销发 `event: revoked` 后关闭，空闲约 15 秒发注释 heartbeat。节点为每条普通事件附上独立 cursor，将已经就绪的事件合并写出，不等待凑批。客户端只记录已接收事件的 cursor，兼容仅在批次末尾提供 cursor 的旧节点，重连时按原生 ID 合并重复事件。
 
 当前事件流是该认证节点的全局通知，`threadId` query 不做服务端过滤。它不是历史或持久消息队列：遇到 reset 必须重读当前原生快照，再合并后续通知。Android 在当前连接状态中保留可信 SSE cursor 并携带 Last-Event-ID 重连；进程重建或节点切换仍先读取快照，不从显示缓存恢复权威 cursor。默认最多 4 条 SSE，超额 429；普通 HTTP worker 耗尽可能直接关闭新连接，不能假定所有容量拒绝均有 JSON 响应。
 
@@ -302,13 +306,14 @@ data: {}
 | --- | --- |
 | 400 | `invalid_request`、`invalid_json`、`invalid_input`、`invalid_path` |
 | 401 | `unauthorized`、`invalid_pairing_code`；连接或配对失效 |
-| 404 | `submission_not_found`、`todo_not_found`、原生 thread 不存在 |
-| 409 | `submission_conflict`、`todo_conflict`、`interaction_expired`、原生状态冲突 |
+| 403 | `file_access_denied`，节点无权读取文件 |
+| 404 | `submission_not_found`、`todo_not_found`、`file_not_found`、原生 thread 不存在 |
+| 409 | `submission_conflict`、`todo_conflict`、`interaction_expired`、`file_changed`、`file_read_failed`、原生状态冲突 |
 | 411 / 415 | 缺少唯一 Content-Length / 请求格式或文件类型不支持 |
 | 413 | `request_too_large`、`file_too_large`、`upload_too_large`、`directory_too_large` |
 | 429 | `pairing_rate_limited`、`stream_limit`、`transfer_busy`、`too_many_downloads` |
 | 501 | `native_method_unsupported`、`native_fs_unsupported` |
-| 503 | `native_unavailable`、`native_timeout`、`native_protocol` 等 |
+| 503 | `native_unavailable`、`native_timeout`、`native_protocol`、`file_reader_unavailable` 等 |
 
 网络中断和 503 不表示原生写操作一定未发生。先查 submission 和原生会话，不能由传输层换 ID 自动重试。
 
@@ -378,7 +383,7 @@ for release as well as takeover. Changed/expired previews must be fetched again.
 
 ## Desktop 与原生历史能力
 
-运行模式：`--codex-runtime auto|desktop|app_server`，桥接目录参数 `--desktop-bridge-dir`。`/v1/node.runtime` 提供所选 writer、桥接可用/就绪、验证状态；会话快照 `nativeRuntime` 绑定该 thread 的实际 writer。原生历史修复通过实际节点执行，`nativeSync.state` 为 ready/converging/unavailable；收敛期间暂停分页，修复成功发送 `relay/historyInvalidated` 并改变 nativeRevision。旧游标不得继续使用。所有原生写入仍受稳定 submission ID 与 writer 边界约束。
+运行模式：`--codex-runtime auto|desktop|app_server|stdio`，桥接目录参数 `--desktop-bridge-dir`。`/v1/node.runtime` 提供所选 writer、桥接可用/就绪、验证状态；会话快照 `nativeRuntime` 绑定该 thread 的实际 writer。原生历史修复通过实际节点执行，`nativeSync.state` 为 ready/converging/unavailable；收敛期间暂停分页，修复成功发送 `relay/historyInvalidated` 并改变 nativeRevision。旧游标不得继续使用。所有原生写入仍受稳定 submission ID 与 writer 边界约束。
 
 图片 input：最多10张，单张20MiB、合计40MiB；仅允许 JPEG/PNG/WebP data URI。服务端校验后分块上传到实际原生节点，改为 localImage 再发原生RPC。普通原生URL/fileId引用仍由原生服务校验。
 

@@ -17,6 +17,8 @@ writer_still_held handoff_release_failed handoff_changed handoff_host_changed ha
 handoff_host_unverified native_host_unverified interaction_expired interaction_changed
 history_changed project_trust_unconfirmed not_managed_worktree invalid_worktree_ref
 git_operation_failed not_git_repository invalid_project review_fingerprint_unavailable
+file_changed file_read_failed file_reader_unavailable file_not_found file_access_denied
+not_regular_file file_too_large transfer_busy expired_download media_pending media_changed
 unauthorized invalid_request forbidden'''.split())
 
 

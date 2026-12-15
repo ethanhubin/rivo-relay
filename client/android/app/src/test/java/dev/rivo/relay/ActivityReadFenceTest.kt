@@ -6,6 +6,18 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ActivityReadFenceTest {
+    @Test fun delayedOlderRevisionCannotLowerTheRequiredRevision() {
+        val fence = ActivityReadFence()
+        val read = ActivityObservation(snapshot(), fence.sequence)
+        fence.invalidate(setOf("t"), snapshot(7))
+        fence.invalidate(setOf("t"), snapshot(4))
+        assertNull(fence.filter(read, "t"))
+        assertNull(fence.filter(read.copy(started = fence.sequence), "t"))
+        assertNotNull(fence.filter(read.copy(response = snapshot(7)), "t"))
+        assertNotNull(fence.filter(read, "other"))
+        assertNotNull(fence.filter(ActivityObservation(snapshot(1, "next"), fence.sequence), "t"))
+    }
+
     private fun snapshot(revision: Int = 5, generation: String = "g") = JSONObject("""{
         "generation":"$generation","revision":$revision,"version":10,"complete":true,
         "tasks":[{"threadId":"t","status":"running"},{"threadId":"other","status":"running"}],

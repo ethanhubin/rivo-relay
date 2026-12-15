@@ -16,18 +16,24 @@ class RefreshPolicyTest {
         assertEquals(setOf("t"), notificationRefreshTargets(event("turn/completed", """{"threadId":"t"}""")))
         assertEquals(emptySet<String>(), notificationRefreshTargets(event("relay/writerDisconnected", """{"threadIds":[]}""")))
         assertNull(notificationRefreshTargets(event("relay/nativeDisconnected")))
+        assertNull(notificationRefreshTargets(event("relay/nativeDisconnected", """{"threadIds":["other"]}""")))
+        assertEquals(setOf("t"), notificationRefreshTargets(event("session/invalidated", """{"sessionId":"t"}""")))
         assertNull(notificationRefreshTargets(RelayEvent("connected", JSONObject())))
         assertEquals(setOf("t"), notificationRefreshTargets(RelayEvent("queue", JSONObject("""{"threadId":"t"}"""))))
     }
 
     @Test fun listEventsRespectProjectAndThreadIdentityButDiscoverNewMembers() {
-        assertFalse(catalogEventRelevant(event("turn/completed", """{"threadId":"other"}"""), "p", setOf("t")))
-        assertTrue(catalogEventRelevant(event("turn/completed", """{"threadId":"t"}"""), "p", setOf("t")))
+        fun relevant(event: RelayEvent, project: String = "p") = catalogEventRelevant(event, project) { "t" in it }
+        assertFalse(relevant(event("turn/completed", """{"threadId":"other"}""")))
+        assertTrue(relevant(event("turn/completed", """{"threadId":"t"}""")))
+        assertFalse(relevant(event("session/invalidated", """{"sessionId":"other"}""")))
+        assertTrue(relevant(event("relay/nativeDisconnected", """{"threadIds":[],"projectId":"other"}""")))
+        assertFalse(catalogEventRelevant(event("item/agentMessage/delta"), "p") { error("scanned list for a delta") })
         val created = event("thread/started", """{"thread":{"id":"new","projectId":"other"}}""")
-        assertFalse(catalogEventRelevant(created, "p", setOf("t")))
-        assertTrue(catalogEventRelevant(created, "__rivo_recent__", setOf("t")))
-        assertTrue(catalogEventRelevant(event("thread/started", """{"threadId":"new"}"""), "p", setOf("t")))
-        assertFalse(catalogEventRelevant(event("relay/writerDisconnected", """{"threadIds":[]}"""), "p", setOf("t")))
+        assertFalse(relevant(created))
+        assertTrue(relevant(created, "__rivo_recent__"))
+        assertTrue(relevant(event("thread/started", """{"threadId":"new"}""")))
+        assertFalse(relevant(event("relay/writerDisconnected", """{"threadIds":[]}""")))
     }
 
     @Test fun submissionRefreshUsesFrozenTargetAndDoesNotRefreshUnrelatedCollections() {

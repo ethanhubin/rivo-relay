@@ -104,6 +104,8 @@ class CodexService(SessionHandoffMixin):
         self._handoff_capabilities = OrderedDict()
         self._generation = None
         self._control_epoch = 0
+        self._control_floor = 0
+        self._session_epochs = OrderedDict()
         self.observations = None
         self.workspaces = None
         self._observed = OrderedDict()
@@ -200,10 +202,28 @@ class CodexService(SessionHandoffMixin):
                 self._unmaterialized.clear()
                 self._active.clear()
                 self._live.clear()
+                self._completed_items.clear()
                 self._pending_terminal.clear()
                 self._generation = self.connection.generation
-                self._control_epoch += 1
+                self._invalidate_control()
         return status
+
+    def _invalidate_control(self, sessions=None):
+        """Under _lock. Runtime recovery still observes every control change."""
+        self._control_epoch += 1
+        if sessions is None:
+            self._control_floor = self._control_epoch
+            self._session_epochs.clear()
+            return
+        for sid in sessions:
+            self._session_epochs[sid] = self._control_epoch
+            self._session_epochs.move_to_end(sid)
+        while len(self._session_epochs) > 4096:
+            # An evicted session must never fall back to a pre-change version.
+            _, self._control_floor = self._session_epochs.popitem(last=False)
+
+    def _session_epoch(self, thread_id):
+        return self._session_epochs.get(thread_id, self._control_floor)
 
     def close(self):
         # Close only Relay-owned session writers; never terminate the metadata daemon.
@@ -655,7 +675,7 @@ class CodexService(SessionHandoffMixin):
     def _session_snapshot(self, thread_id, cursor=None, limit=30, native_revision=None):
         self.start()
         with self._lock:
-            generation, control_epoch = self.connection.generation, self._control_epoch
+            generation, control_epoch = self.connection.generation, self._session_epoch(thread_id)
         activity_token = self.activity.read_token()
         # Reconcile the idle persisted history before resume takes a writer lock.
         # A live Desktop/CLI writer remains authoritative and is never released.
@@ -804,7 +824,7 @@ class CodexService(SessionHandoffMixin):
                 **execution_projection(status, queue, read_only=read_only, requests=requests,
                                        ownership_unverified=writer_owner == 'unknown')}
         with self.interactions.guard(interaction_snapshot), self._lock:
-            if (generation != self.connection.generation or control_epoch != self._control_epoch
+            if (generation != self.connection.generation or control_epoch != self._session_epoch(thread_id)
                     or interaction_snapshot['generation'] != str(generation)):
                 raise CodexError('会话控制状态已变化，请重新读取', code='session_changed', http_status=409)
             result['sessionState'] = session_state(session_id=thread_id, generation=generation,
@@ -1274,7 +1294,7 @@ class CodexService(SessionHandoffMixin):
     def _interaction_invalidated(self, session_id):
         if isinstance(session_id, str) and session_id:
             with self._lock:
-                self._control_epoch += 1
+                self._invalidate_control([session_id])
                 generation = self.connection.generation
             self.on_event(invalidated(session_id, generation, 'interactions'))
             # Replies need not produce a native resolution event. Invalidate
@@ -1511,16 +1531,31 @@ class CodexService(SessionHandoffMixin):
             return
         if event.get("connectionId", self.connection.generation) != self.connection.generation:
             return
-        affected_interactions = self.interactions.receive(event)
-        if affected_interactions is False:
-            return
-        affected_interactions = affected_interactions or set()
         method, params = event.get("method"), event.get("params", {})
         thread_id, turn_id = params.get("threadId", params.get('conversationId')), params.get("turnId")
         if (thread_id is not None and not isinstance(thread_id, str)) or (turn_id is not None and not isinstance(turn_id, str)):
             return
-        interaction_change = ('id' in event and method != 'item/tool/call') or method in {
-            'serverRequest/resolved', 'serverRequest/completed', 'turn/completed'}
+        # Reject conflicting identities before mutating either pending requests or live turns.
+        terminal_event = method in {'turn/completed', 'turn/failed', 'turn/interrupted'}
+        if method == 'turn/started' or terminal_event:
+            nested = params.get('turn', {})
+            if not isinstance(nested, dict):
+                return
+            nested_id = nested.get('id')
+            if nested_id is not None and (not isinstance(nested_id, str) or turn_id and nested_id != turn_id):
+                return
+        affected_interactions = self.interactions.receive(event)
+        if affected_interactions is False:
+            return
+        affected_interactions = affected_interactions or set()
+        if not thread_id and method in {'serverRequest/resolved', 'serverRequest/completed'} and len(affected_interactions) == 1:
+            # The request owner is known even when the runtime only sent its ID.
+            # Carry that scope through activity reconciliation and SSE clients.
+            thread_id = next(iter(affected_interactions))
+            params = {**params, 'threadId': thread_id}
+            event = {**event, 'params': params}
+        interaction_change = ('id' in event and method != 'item/tool/call') or terminal_event or method in {
+            'serverRequest/resolved', 'serverRequest/completed'}
         control_change = interaction_change or method in {
             'turn/started', 'thread/started', 'thread/status/changed', 'thread/settings/updated',
             'thread/goal/updated', 'thread/goal/cleared', 'thread/closed', 'thread/deleted', 'thread/archived',
@@ -1531,18 +1566,26 @@ class CodexService(SessionHandoffMixin):
         # Token usage does not change project membership or activity counters.
         # Invalidating on every usage notification discards expensive in-flight
         # catalog refreshes while an unrelated chat is generating.
-        if (method.startswith(("thread/", "project/")) and method != 'thread/tokenUsage/updated') or method in {
-                "turn/started", "turn/completed", "relay/nativeDisconnected", "relay/writerDisconnected"}:
+        if terminal_event or (method.startswith(("thread/", "project/")) and method != 'thread/tokenUsage/updated') or method in {
+                "turn/started", "relay/nativeDisconnected", "relay/writerDisconnected"}:
             self.projects.invalidate()
         with self._lock:
             if control_change:
-                self._control_epoch += 1
                 if thread_id:
                     invalidated_sessions.add(thread_id)
+                elif method == 'thread/started' and isinstance(params.get('thread'), dict):
+                    started_id = params['thread'].get('id')
+                    if isinstance(started_id, str) and started_id:
+                        invalidated_sessions.add(started_id)
                 if method == 'relay/nativeDisconnected':
                     invalidated_sessions.update(self._joined | set(self._active) | set(self._created))
                 elif method == 'relay/writerDisconnected':
                     invalidated_sessions.update(params.get('threadIds', []))
+                metadata_only = method == 'relay/writerDisconnected' and params.get('threadIds') == []
+                if method == 'relay/nativeDisconnected' or (not invalidated_sessions and not metadata_only):
+                    self._invalidate_control()
+                else:
+                    self._invalidate_control(invalidated_sessions)
             if thread_id and turn_id and method == 'turn/plan/updated':
                 self._observe(thread_id, 'plan', turn_id, {'turnId': turn_id, 'plan': params.get('plan', []), 'explanation': params.get('explanation')})
             elif thread_id and turn_id and method == 'turn/diff/updated':
@@ -1588,18 +1631,30 @@ class CodexService(SessionHandoffMixin):
                 self._joined.discard(thread_id)
                 self._created.pop(thread_id, None)
                 self._materializing.pop(thread_id, None)
-            elif method in {"turn/started", "turn/completed"} and thread_id:
+            elif (method == 'turn/started' or terminal_event) and thread_id:
                 turn = copy.deepcopy(params.get("turn", {}))
-                if not isinstance(turn, dict):
-                    return
-                turn_id = turn.get("id")
+                turn_id = turn.get("id") or turn_id
                 if isinstance(turn_id, str) and turn_id:
+                    turn['id'] = turn_id
                     previous = self._live.get((thread_id, turn_id))
+                    if method == 'turn/started':
+                        turn.setdefault('status', 'inProgress')
+                    elif turn.get('status') not in TERMINAL:
+                        # A bare completion replay carries no new outcome.
+                        prior = (previous or {}).get('status')
+                        turn['status'] = prior if method == 'turn/completed' and prior in TERMINAL else method.split('/')[1]
+                    for field in ('startedAt', 'completedAt', 'durationMs', 'error'):
+                        if field not in turn and field in params:
+                            turn[field] = copy.deepcopy(params[field])
+                        if field not in turn and previous and field in previous and (
+                                field == 'startedAt' or previous.get('status') == turn.get('status')):
+                            turn[field] = copy.deepcopy(previous[field])
                     if method == 'turn/started' and previous and previous.get('status') in TERMINAL:
                         return
                     if previous and not turn.get('items'):
                         turn['items'] = copy.deepcopy(previous.get('items', []))
-                    if method == 'turn/completed' and (previous is not None or self._active.get(thread_id) == turn_id):
+                    turn.setdefault('items', [])
+                    if terminal_event and (previous is not None or self._active.get(thread_id) == turn_id):
                         self._pending_terminal.add((thread_id, turn_id))
                     self._live[(thread_id, turn_id)] = turn
                     if method == "turn/started":
@@ -1626,7 +1681,7 @@ class CodexService(SessionHandoffMixin):
         # Apply native interaction/live state before waking reconciliation, and
         # update the table before publishing the event to HTTP subscribers.
         if hasattr(self, 'activity'):
-            self.activity.receive(event)
+            self.activity.receive(event, affected_interactions=affected_interactions)
         for sid in invalidated_sessions:
             if isinstance(sid, str) and sid:
                 self.on_event(invalidated(sid, self.connection.generation,
@@ -1640,26 +1695,41 @@ class CodexService(SessionHandoffMixin):
     def _mark_completed_items(self, thread_id, turns):
         """Annotate only the response copy, after checking native convergence."""
         with self._lock:
-            completed = {turn_id: set(ids) for (tid, turn_id), ids in self._completed_items.items()
-                         if tid == thread_id}
+            completed = {turn['id']: set(ids) for turn in turns
+                         if (ids := self._completed_items.get((thread_id, turn['id'])))}
         for turn in turns:
+            ids = completed.get(turn['id'])
+            if not ids:
+                continue
             for item in turn.get('items', []):
-                if (item.get('id') in completed.get(turn['id'], set())
-                        and item.get('type') in {'agentMessage', 'agent_message'}):
+                if item.get('id') in ids and item.get('type') in {'agentMessage', 'agent_message'}:
                     item['relayCompleted'] = True
 
     def _merge_live(self, thread_id, turns):
         settled_turn = self.native_journal.settled_interruption(thread_id)
-        with self._lock:
-            live = [copy.deepcopy(t) for (tid, _), t in self._live.items() if tid == thread_id]
-            pending_terminal = set(self._pending_terminal)
-            completed_items = {key: set(value) for key, value in self._completed_items.items()}
         by_id = {t["id"]: t for t in turns}
+        live, pending_terminal, completed_items = [], set(), {}
+        with self._lock:
+            # The live ring can contain many large completed turns. Copy only
+            # candidates that can still contribute to this page, under the lock.
+            for key, turn in self._live.items():
+                if key[0] != thread_id:
+                    continue
+                if key[1] == settled_turn and turn.get('status') == 'inProgress':
+                    continue
+                target = by_id.get(key[1])
+                if target is None:
+                    if turn.get('status') != 'inProgress' and key not in self._pending_terminal:
+                        continue
+                elif target.get('status') not in {'inProgress', 'notStarted', 'interrupted'}:
+                    self._pending_terminal.discard(key)
+                    continue
+                if key in self._pending_terminal:
+                    pending_terminal.add(key)
+                if key in self._completed_items:
+                    completed_items[key] = self._completed_items[key].copy()
+                live.append(copy.deepcopy(turn))
         for current in live:
-            if current['id'] == settled_turn and current.get('status') == 'inProgress':
-                # An old writer's deltas cannot revive an interruption confirmed
-                # by the current owner. New turns and terminal events still win.
-                continue
             if current["id"] not in by_id:
                 # A just-completed observed turn can still be ahead of persisted
                 # history. Keep its temporary projection until native catches up;
@@ -1672,17 +1742,14 @@ class CodexService(SessionHandoffMixin):
                     turns.append(current)
                 continue
             target = by_id[current["id"]]
-            if target.get("status") not in {"inProgress", "notStarted", "interrupted"}:
-                with self._lock:
-                    self._pending_terminal.discard((thread_id, current['id']))
-                continue
             existing = {i["id"]: i for i in target.get("items", [])}
+            completed = completed_items.get((thread_id, current['id']), ())
             for item in current.get("items", []):
                 old = existing.get(item["id"])
                 if old is None:
                     target["items"].append(item)
                 else:
-                    merged = merge_item(old, item, completed=item['id'] in completed_items.get((thread_id, current['id']), set()))
+                    merged = merge_item(old, item, completed=item['id'] in completed)
                     old.clear()
                     old.update(merged)
             if current.get("status") == "inProgress" or (thread_id, current['id']) in pending_terminal:

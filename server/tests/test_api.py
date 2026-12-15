@@ -341,7 +341,7 @@ class ApiTests(RelayHTTPFixture, unittest.TestCase):
             self.assertEqual(index + 1, native.respond.call_count)
 
     def test_native_goal_responses_are_accepted_and_receipt_polling_finishes(self):
-        native = Mock(spec=['request'])
+        native = Mock(spec=['request', 'generation'], generation='test-generation')
         service = CodexService(connection=native)
         self.native.update_goal = service.update_goal
         with patch.object(service, 'start'), patch.object(service, '_assert_workspace'), \
@@ -629,6 +629,47 @@ class ApiTests(RelayHTTPFixture, unittest.TestCase):
         ticket = '/v1/download-links/' + link['url'].rsplit('/', 1)[-1]
         status, data, headers = download(ticket, {'Range': 'bytes=-3'})
         self.assertEqual((206, b'hij', 'bytes 7-9/10'), (status, data, headers['Content-Range']))
+
+    def test_download_errors_are_specific_and_do_not_expose_native_details(self):
+        path = '/v1/files/download?path=%2Fprivate%2Fsample'
+        for code, status, hint in [
+                ('file_changed', 409, '生成完成'), ('file_not_found', 404, '找不到'),
+                ('file_access_denied', 403, '权限'), ('file_read_failed', 409, '读取文件失败'),
+                ('file_reader_unavailable', 503, 'Python')]:
+            self.native.prepare_download = Mock(side_effect=NativeFailure(code, status))
+            with patch('rivo_relay.api.event') as log:
+                actual, result, _ = self.request('GET', path, token=self.token)
+            self.assertEqual(status, actual)
+            self.assertEqual(code, result['error']['code'])
+            self.assertIn(hint, result['error']['message'])
+            response = next(call.kwargs for call in log.call_args_list if call.args[0] == 'http_response')
+            self.assertEqual(code, response['error_code'])
+            self.assertNotIn('private', str(result) + str(log.call_args_list))
+
+    def test_interrupted_download_closes_stream_and_releases_slot(self):
+        def interrupted():
+            yield b'old'
+            raise NativeFailure('file_changed')
+        self.native.prepare_download = lambda *args: {
+            'size': 6, 'start': 0, 'end': 5, 'partial': False,
+            'etag': '"old"', 'chunks': interrupted()}
+        self.app.file_transfer_slots = threading.BoundedSemaphore(1)
+        client = http.client.HTTPConnection('127.0.0.1', self.port, timeout=4)
+        self.addCleanup(client.close)
+        with patch('rivo_relay.api.event') as log:
+            client.request('GET', '/v1/files/download?path=%2Fprivate%2Fsample',
+                           headers={'Authorization': 'Bearer ' + self.token})
+            response = client.getresponse()
+            self.assertEqual(200, response.status)
+            with self.assertRaises(http.client.IncompleteRead) as failure:
+                response.read()
+        self.assertEqual(b'old', failure.exception.partial)
+        finished = next(call.kwargs for call in log.call_args_list if call.args[0] == 'node_request_finished'
+                        and call.kwargs['route'] == 'files')
+        self.assertEqual(('transfer_interrupted', 'file_changed'), (finished['outcome'], finished['error_code']))
+        self.assertNotIn('private', str(log.call_args_list))
+        self.assertTrue(self.app.file_transfer_slots.acquire(False))
+        self.app.file_transfer_slots.release()
 
     def test_disconnected_get_releases_waiting_handler(self):
         import queue
@@ -1009,6 +1050,21 @@ class ApiTests(RelayHTTPFixture, unittest.TestCase):
         self.assertEqual(status, 409)
         self.assertEqual(self.native.created, [])
         self.assertEqual(self.native.sent, [])
+
+    def test_sse_resumes_inside_a_batch_from_the_last_consumed_event(self):
+        bus = self.app.events
+        for n in range(8):
+            bus.publish({'method': 'test/delta', 'params': {'n': n}})
+        client = http.client.HTTPConnection('127.0.0.1', self.port, timeout=3)
+        self.addCleanup(client.close)
+        client.request('GET', '/v1/events', headers={'Authorization': 'Bearer ' + self.token,
+                                                     'Last-Event-ID': bus.cursor(3)})
+        stream = client.getresponse()
+        self.addCleanup(stream.close)
+        for n in range(3, 8):
+            event = self.event(stream)
+            self.assertEqual(bus.cursor(n + 1), event['id'])
+            self.assertEqual(n, json.loads(event['data'])['params']['n'])
 
     def test_sse_rechecks_revocation_after_waiting_before_emitting_native_data(self):
         self._stop()

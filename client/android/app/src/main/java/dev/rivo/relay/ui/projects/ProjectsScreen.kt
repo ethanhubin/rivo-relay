@@ -62,10 +62,9 @@ data class ProjectSummary(
 
 /** Project row geometry migrated from QiGuang HomeScreen.CodexProjectRow; no Agent or node registry coupling. */
 @Composable
-@Suppress("UNUSED_PARAMETER")
 fun ProjectsScreen(projects: List<ProjectSummary>, nodeName: String, loading: Boolean,
-    onProject: (ProjectSummary) -> Unit, onConnection: () -> Unit, onRefresh: () -> Unit, onAdd: (() -> Unit)? = null,
-    usage: CodexUsage? = null, usageLoading: Boolean = false, usageError: String? = null, onRefreshUsage: (() -> Unit)? = null, canAdd: Boolean = true,
+    onProject: (ProjectSummary) -> Unit, onRefresh: () -> Unit, onAdd: (() -> Unit)? = null,
+    usage: CodexUsage? = null, canAdd: Boolean = true,
     savedNodes: List<dev.rivo.relay.connection.SavedNode> = emptyList(), currentBase: String = "",
     onSelectNode: (String) -> Unit = {}, onAddNode: () -> Unit = {}, canAddNode: Boolean = true, nodeConnected: Boolean? = null,
     pinnedProjectIds: List<String> = emptyList(), onPinProject: ((String, Boolean) -> Unit)? = null, nodeRuntime: String = "") {

@@ -1,13 +1,12 @@
 """Read-only Git membership on the connected native host, never Relay's host."""
 from collections import OrderedDict
-from contextlib import contextmanager
 import json
 import threading
 import time
 
 from .connection import CodexError
 from .host_commands import node_command
-from ..read_budget import checkpoint, read_lock
+from ..read_budget import checkpoint, read_flight
 
 
 _DISCOVER = r'''
@@ -60,21 +59,6 @@ class ExternalWorktrees:
         if str(self.connection.generation) != expected:
             raise CodexError('原生运行时已变化，请重新读取工作区', code='history_changed', http_status=409)
 
-    @contextmanager
-    def _flight(self, key):
-        # Keep locks alive while readers hold or await them, independently of LRU eviction.
-        with self._lock:
-            entry = self._flights.setdefault(key, [threading.Lock(), 0])
-            entry[1] += 1
-        try:
-            with read_lock(entry[0]):
-                yield
-        finally:
-            with self._lock:
-                entry[1] -= 1
-                if not entry[1]:
-                    self._flights.pop(key)
-
     def _cached(self, key):
         with self._lock:
             cached = self._cache.get(key)
@@ -95,7 +79,7 @@ class ExternalWorktrees:
         key = (str(self.connection.generation), json.dumps(request, sort_keys=True))
         result = self._cached(key)
         if result is None:
-            with self._flight(key):
+            with read_flight(self._lock, self._flights, key):
                 self._generation(key[0])
                 result = self._cached(key)
                 if result is None:
@@ -116,8 +100,7 @@ class ExternalWorktrees:
                         while len(self._cache) > 8:
                             self._cache.popitem(last=False)
         checkpoint()
-        if str(self.connection.generation) != key[0]:
-            raise CodexError('原生运行时已变化，请重新读取工作区', code='history_changed', http_status=409)
+        self._generation(key[0])
         project_roots = {project['id']: project['roots'] for project in roots}
         found = {}
         for thread in candidates:

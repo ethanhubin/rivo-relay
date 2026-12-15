@@ -11,6 +11,32 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ConnectionRecoveryTest {
+    @Test fun foregroundJoinsBackgroundProbeAndWaitsForOneRefresh() = runTest {
+        var probes = 0
+        var refreshes = 0
+        val recovery = ConnectionRecovery(this, { probes++; delay(100) },
+            { error("healthy transport") }, { error("unexpected reconnect") }, { throw it },
+            synchronizedRead = { delay(50); refreshes++ })
+        recovery.failed(IOException("read failed"))
+        runCurrent()
+        val first = launch { recovery.refresh() }
+        val second = launch { recovery.refresh() }
+        advanceTimeBy(125)
+        assertTrue(first.isActive && second.isActive)
+        advanceUntilIdle()
+        assertEquals(1, probes)
+        assertEquals(1, refreshes)
+    }
+
+    @Test fun failedSynchronizationDoesNotResetAHealthyConnection() = runTest {
+        var failure: Throwable? = null
+        val recovery = ConnectionRecovery(this, {}, { error("unexpected reset") },
+            { throw IOException("catalog failed") }, { failure = it })
+        recovery.refresh()
+        assertEquals("catalog failed", failure?.message)
+        assertEquals(RecoveryState.CONNECTED, recovery.state.value)
+    }
+
     @Test fun networkSwitchCancelsStalledProbeWithoutWaitingForTimeout() = runTest {
         var probes = 0
         var restored = 0

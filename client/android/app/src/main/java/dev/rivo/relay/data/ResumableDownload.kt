@@ -16,14 +16,18 @@ import kotlin.coroutines.resumeWithException
 /** QiGuang's partial-file cache, adapted to authenticated nodes and strong file validators. */
 internal object ResumableDownload {
     private const val LIMIT = 1024L * 1024 * 1024
+    private class InterruptedBody(val tag: String, val failure: IOException) : IOException(failure)
     private data class Gate(val mutex: Mutex = Mutex(), var users: Int = 0)
     private val gates = mutableMapOf<String, Gate>()
     private fun digest(value: String) = MessageDigest.getInstance("SHA-256")
         .digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
-    private fun validator(value: String?) = value?.takeIf { it.startsWith('"') && it.endsWith('"') && it.length <= 1024 }
+    private fun validator(value: String?) = value?.takeIf {
+        it.length in 2..1024 && it.first() == '"' && it.last() == '"' &&
+            it.substring(1, it.lastIndex).all { c -> c == '!' || c in '#'..'~' || c.code in 128..255 }
+    }
 
     suspend fun get(directory: File, scope: String, source: String, client: OkHttpClient,
-                    request: Request, nodeErrors: Boolean = false, progress: (Long, Long) -> Unit): File {
+                    request: Request, nodeDownload: Boolean = false, progress: (Long, Long) -> Unit): File {
         require(request.method == "GET")
         // A download can safely try the next resolved address after a broken socket.
         // This client is never used for native mutations or submission replay.
@@ -55,7 +59,17 @@ internal object ResumableDownload {
                     val etag = validator(saved?.optString("etag"))
                     val builder = request.newBuilder().header("Accept-Encoding", "identity")
                     if (offset > 0 && etag != null) builder.header("Range", "bytes=$offset-").header("If-Range", etag)
-                    val retry = transfer(reader, builder.build(), part, metadata, offset, etag, nodeErrors, progress)
+                    val retry = try {
+                        transfer(reader, builder.build(), part, metadata, offset, etag, nodeDownload, progress)
+                    } catch (interrupted: InterruptedBody) {
+                        // The response may have replaced a previous cache entry with a new version.
+                        // Resume only the bytes written by this response, under the same key lock.
+                        if (attempt != 0) throw interrupted.failure
+                        saved = JSONObject().put("etag", interrupted.tag)
+                        previousFile = null
+                        delay(250)
+                        return@repeat
+                    }
                     if (!retry) {
                         val published = if (part.isFile) {
                             val target = File(directory, "$key.${UUID.randomUUID()}.complete")
@@ -80,7 +94,7 @@ internal object ResumableDownload {
     }
 
     private suspend fun transfer(client: OkHttpClient, request: Request, part: File, metadata: File,
-                                 offset: Long, previousTag: String?, nodeErrors: Boolean, progress: (Long, Long) -> Unit): Boolean {
+                                 offset: Long, previousTag: String?, nodeDownload: Boolean, progress: (Long, Long) -> Unit): Boolean {
         val finished = CompletableDeferred<Unit>()
         try {
             return suspendCancellableCoroutine { continuation ->
@@ -101,7 +115,7 @@ internal object ResumableDownload {
                                 return@use true
                             }
                             if (!reply.isSuccessful) {
-                                val error = if (nodeErrors) runCatching {
+                                val error = if (nodeDownload) runCatching {
                                     JSONObject(reply.peekBody(4096).string()).optJSONObject("error")
                                 }.getOrNull() else null
                                 val message = error?.optString("message")?.takeIf(String::isNotBlank)
@@ -131,7 +145,18 @@ internal object ResumableDownload {
                                         val buffer = ByteArray(65536)
                                         while (true) {
                                             if (call.isCanceled()) throw IOException("下载已取消")
-                                            val size = input.read(buffer); if (size < 0) break
+                                            // Only a broken node response may resume automatically. Never
+                                            // replay a disk write failure, cancellation or HTTP rejection.
+                                            val size = try {
+                                                input.read(buffer).also {
+                                                    if (it < 0 && count < total) throw IOException("下载不完整，请重试")
+                                                }
+                                            } catch (error: IOException) {
+                                                if (nodeDownload && tag != null && count < total && !call.isCanceled())
+                                                    throw InterruptedBody(tag, error)
+                                                throw error
+                                            }
+                                            if (size < 0) break
                                             count += size
                                             require(count <= LIMIT && (total < 0 || count <= total)) { "文件超出声明大小" }
                                             output.write(buffer, 0, size); progress(count, total)

@@ -25,7 +25,7 @@ class CatalogManagementUiTest {
     @Test fun multipleSessionsArchiveTogetherAndUnreadIsVisible() {
         val threads = listOf("one", "two").map { ThreadSummary(it, "会话 $it", "", "idle", "/project", "p") }
         var archived: List<String>? = null
-        compose.setContent { RivoTheme { Surface { SessionsScreen("项目", threads, false, true, {}, {}, {}, {},
+        compose.setContent { RivoTheme { Surface { SessionsScreen("项目", threads, false, true, {}, {}, {},
             onArchivedChanged = {}, onArchive = { selected, archive -> if (archive) archived = selected.map { it.id } }, unreadThreadIds = setOf("one")) } } }
         compose.onNodeWithTag("unread_thread_one", useUnmergedTree = true).assertExists()
         compose.onNodeWithTag("thread_one").performTouchInput { longClick() }
@@ -37,7 +37,7 @@ class CatalogManagementUiTest {
 
     @Test fun runningSessionCannotBeArchived() {
         val thread = ThreadSummary("running", "执行中", "", "running", "/project", "p")
-        compose.setContent { RivoTheme { Surface { SessionsScreen("项目", listOf(thread), false, true, {}, {}, {}, {}, onArchive = { _, _ -> }) } } }
+        compose.setContent { RivoTheme { Surface { SessionsScreen("项目", listOf(thread), false, true, {}, {}, {}, onArchive = { _, _ -> }) } } }
         compose.onNodeWithTag("thread_running").performTouchInput { longClick() }
         compose.onNodeWithTag("archive_sessions").assertIsNotEnabled()
     }
@@ -80,7 +80,7 @@ class CatalogManagementUiTest {
     @Test fun sessionsUseCompactRowsAndSearchClearsHiddenSelection() {
         val threads = listOf(ThreadSummary("one", "One", "Preview must stay hidden", "idle", "/project", "p"),
             ThreadSummary("two", "Two", "Other preview", "idle", "/project", "p"))
-        compose.setContent { RivoTheme { Surface { SessionsScreen("项目", threads, false, true, {}, {}, {}, {}, onArchive = { _, _ -> }) } } }
+        compose.setContent { RivoTheme { Surface { SessionsScreen("项目", threads, false, true, {}, {}, {}, onArchive = { _, _ -> }) } } }
         compose.onNodeWithText("Preview must stay hidden").assertDoesNotExist()
         compose.onNodeWithText("刷新会话").assertDoesNotExist()
         compose.onNodeWithText("会话").assertExists()
@@ -93,7 +93,7 @@ class CatalogManagementUiTest {
     @Test fun archivedSessionTapDoesNotAcquireAWriter() {
         var opened = false
         val thread = ThreadSummary("archived", "Archived", "", "idle", "/project", "p")
-        compose.setContent { RivoTheme { Surface { SessionsScreen("项目", listOf(thread), false, true, {}, { opened = true }, {}, {}, archived = true,
+        compose.setContent { RivoTheme { Surface { SessionsScreen("项目", listOf(thread), false, true, {}, { opened = true }, {}, archived = true,
             onArchive = { _, _ -> }) } } }
         compose.onNodeWithTag("thread_archived").performClick()
         compose.runOnIdle { assertFalse(opened) }

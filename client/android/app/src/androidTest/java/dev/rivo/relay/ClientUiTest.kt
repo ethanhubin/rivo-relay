@@ -49,7 +49,7 @@ class ClientUiTest {
     @Test fun loggedInHomeIsProjectListAndOpensChosenProject() {
         val project = ProjectSummary("p", "隔离项目", "/test/project")
         var chosen: ProjectSummary? = null
-        compose.setContent { RivoTheme { ProjectsScreen(listOf(project), "测试节点", false, { chosen = it }, {}, {}) } }
+        compose.setContent { RivoTheme { ProjectsScreen(listOf(project), "测试节点", false, { chosen = it }, {}) } }
         compose.onNodeWithTag("projects_page").assertIsDisplayed()
         compose.onNodeWithTag("project_p").performClick()
         compose.runOnIdle { assertEquals(project, chosen) }

@@ -65,11 +65,15 @@ class Interactions:
         with self._lock:
             if event.get('connectionId', self.connection.generation) != self.connection.generation:
                 return
-            before = copy.deepcopy(self._pending)
-            before_claims = set(self._claims)
-            previous_sessions = {self._thread(r['params']) for r in [*self._pending.values(), *(c['request'] for c in self._claims.values())]}
-            self._sync_generation()
             method = event.get("method", "")
+            if ('id' not in event and self._generation == self.connection.generation
+                    and method.endswith(('/delta', 'Delta'))):
+                return set()
+            # Requests are replaced, never edited in place. Keep their owners
+            # so an unscoped resolution invalidates only the affected sessions.
+            before = self._pending.copy()
+            before_claims = self._claims.copy()
+            self._sync_generation()
             params = event.get('params') or {}
             thread_id = self._thread(params)
             turn_id = params.get('turnId') or (params.get('turn') or {}).get('id')
@@ -120,14 +124,19 @@ class Interactions:
                 self._drop(lambda r: self._thread(r['params']) == thread_id)
             elif method in ('thread/unarchived', 'thread/started'):
                 self._excluded.discard(thread_id or (params.get('thread') or {}).get('id'))
-            if before != self._pending or before_claims != set(self._claims):
-                self._revision += 1
+            changed = {key for key in before.keys() | self._pending.keys()
+                       if before.get(key) != self._pending.get(key)}
+            dropped = before_claims.keys() - self._claims.keys()
+            if not changed and not dropped:
+                return set()
+            self._revision += 1
             for key, request in self._pending.items():
                 if before.get(key) != request or key not in self._request_revisions:
                     self._request_revisions[key] = revision_of(str(self._generation), self._revision, request)
             self._request_revisions = {key: value for key, value in self._request_revisions.items() if key in self._pending}
-            current_sessions = {self._thread(r['params']) for r in self._pending.values()}
-            return {sid for sid in previous_sessions | current_sessions if isinstance(sid, str) and sid} if before != self._pending or before_claims != set(self._claims) else set()
+            affected = [source[key] for key in changed for source in (before, self._pending) if key in source]
+            affected.extend(before_claims[key]['request'] for key in dropped)
+            return {sid for request in affected if isinstance(sid := self._thread(request['params']), str) and sid}
 
     def discard_thread(self, thread_id):
         """Expire requests after the owning writer has stopped; never answer them."""
@@ -147,10 +156,15 @@ class Interactions:
             params = (self._pending.get(key) or {}).get('params', {})
             return params.get('threadId', params.get('conversationId'))
 
+    def _session_revision(self, thread_id):
+        return revision_of([(key, self._request_revisions[key]) for key, request in self._pending.items()
+                            if self._thread(request['params']) == thread_id])
+
     def snapshot(self, thread_id):
         with self._lock:
             requests = self.list(thread_id)
-            return {'generation': str(self.connection.generation), 'revision': str(self._revision), 'requests': requests,
+            return {'generation': str(self.connection.generation), 'sessionId': thread_id,
+                    'revision': self._session_revision(thread_id), 'requests': requests,
                     'interactions': [project_interaction(request, self._request_revisions[request['key']]) for request in requests]}
 
     @contextmanager
@@ -158,7 +172,7 @@ class Interactions:
         """No native I/O while held; prevent a late HTTP cut reviving requests."""
         with self._lock:
             if (snapshot['generation'] != str(self.connection.generation)
-                    or snapshot['revision'] != str(self._revision)):
+                    or snapshot['revision'] != self._session_revision(snapshot['sessionId'])):
                 raise CodexError('原生交互已变化，请重新读取会话', code='session_changed', http_status=409)
             yield
 

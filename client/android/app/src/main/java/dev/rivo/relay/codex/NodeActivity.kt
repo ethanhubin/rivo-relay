@@ -26,35 +26,37 @@ internal fun NodeActivity.accept(response: org.json.JSONObject, allowSameVersion
         response.optJSONArray("unknownThreadIds") != null)
     if (response.string("generation") in retiredGenerations) return this
     val nextVersion = response.optLong("version", -1)
+    val nextRevision = response.optLong("revision", -1)
+    if (generation == response.string("generation") && revision >= 0 && nextRevision in 0 until revision) return this
     if (generation == response.string("generation") && version >= 0 && (nextVersion < version || nextVersion == version && !allowSameVersionReconfirmation)) return this
     fun ids(key: String) = response.getJSONArray(key).let { values ->
         (0 until values.length()).map { values.getString(it) }.toSet()
     }
     val known = ids("knownThreadIds")
     val unknown = ids("unknownThreadIds")
-    val tasks = response.objects("tasks").map { row ->
-        threadSummary(org.json.JSONObject(row.toString()).put("id", row.string("threadId")))
-    }.filter { it.id in known && it.id !in unknown }.associateBy { it.id }
+    // Dropping malformed tasks would turn their known sessions into confirmed idle rows.
+    val rows = response.getJSONArray("tasks")
+    val seen = hashSetOf<String>()
+    val tasks = buildMap {
+        for (index in 0 until rows.length()) {
+            val row = rows.getJSONObject(index)
+            val id = row.string("threadId")
+            require(id.isNotBlank() && seen.add(id) && row.string("status").isNotBlank())
+            if (id in known && id !in unknown) put(id, threadSummary(org.json.JSONObject(row.toString()).put("id", id)))
+        }
+    }
     return NodeActivity(tasks, unknown, true, known, response.string("generation"), nextVersion,
-        retiredGenerations + setOf(generation).filter { it.isNotBlank() && it != response.string("generation") }, response.optLong("revision", -1))
+        retiredGenerations + setOf(generation).filter { it.isNotBlank() && it != response.string("generation") }, nextRevision)
 }
 
 /** null means node-wide uncertainty; an empty set changes no execution state. */
 internal fun activityInvalidatedThreads(event: RelayEvent): Set<String>? {
     val activityChanged = event.type == "native" && event.payload.string("method") == "relay/activityChanged"
     if (!activityChanged && !catalogLifecycleEvent(event)) return emptySet()
-    if (event.type in setOf("reset", "connected", "revoked")) return null
     val method = event.payload.string("method")
-    if (method == "relay/nativeDisconnected") return null
     // Project metadata can require a catalog refresh without invalidating execution.
     if (method.startsWith("project/")) return emptySet()
-    val params = event.payload.optJSONObject("params") ?: return null
-    params.optJSONArray("threadIds")?.let { ids ->
-        return (0 until ids.length()).map { ids.optString(it) }.filter(String::isNotBlank).toSet()
-    }
-    val id = params.string("sessionId").ifBlank { params.string("threadId") }.ifBlank { params.string("conversationId") }
-        .ifBlank { params.optJSONObject("thread")?.string("id").orEmpty() }
-    return id.takeIf(String::isNotBlank)?.let { setOf(it) }
+    return eventThreadIds(event)
 }
 
 // Keep idle polling as a recovery fallback, not the real-time mechanism.
@@ -132,4 +134,5 @@ fun nodeActivity(api: RelayApi, sync: NodeSessionSync, scope: CoroutineScope,
             }
         } finally { events.cancel(); snapshots.cancel(); signals.close() }
     }
-}.stateIn(scope, SharingStarted.WhileSubscribed(0), NodeActivity())
+// A new foreground observer must not see pre-disconnect activity as confirmed.
+}.stateIn(scope, SharingStarted.WhileSubscribed(replayExpirationMillis = 0), NodeActivity())

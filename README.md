@@ -6,13 +6,15 @@ Rivo Relay 是自托管的 Android 工作台。手机连接电脑上的 Relay �
 
 1. 按[节点部署指南](docs/node-deployment.md)准备运行环境并启动 Codex 节点。接入已有 DeepSeek Harness 时，按 [DSH 指南](docs/dsh-integration.md)配置。
 2. 使用 VPS 的 HTTPS 直链安装 Android App，再扫描[节点配对二合一码](docs/vps-gateway.md#手机配对二合一码)。
-3. 选择项目，开始或继续会话。
+3. 选择项目，开始或继续会话。普通断线会保留配对，节点撤销授权后需要重新配对。
+
+会话历史、权限和执行状态由原生运行时提供。Relay 保存草稿、待办与提交回执。写入响应丢失时按原提交 ID 核对结果。各项能力见[功能说明](docs/feature-parity.md)。
 
 手机在「设置 → 检查更新」安装新版。节点自动更新和既有设备迁移见 [VPS 统一更新](docs/central-updates.md)，共享桌面会话见 [Codex Desktop 桥接](docs/codex-desktop-bridge.md)。
 
 ## 开发
 
-安装服务端依赖：
+在仓库根目录安装服务端依赖。
 
 ```sh
 python3.11 -m venv .venv

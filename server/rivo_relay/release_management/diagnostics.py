@@ -1,11 +1,9 @@
 """Read-only checks on the machine that actually executes a release."""
 import hashlib
 import json
-import os
 from pathlib import Path
 import plistlib
 import re
-import shlex
 import shutil
 import subprocess
 import sys

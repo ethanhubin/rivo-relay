@@ -5,6 +5,7 @@ import queue
 import select
 import socket
 import ssl
+import threading
 import time
 
 from .observability import event
@@ -62,6 +63,18 @@ def checkpoint():
             raise ReadStopped('Read connection closed', reason='connection_closed') from error
 
 
+def read_timeout(maximum):
+    """Limit a blocking read to the time left in this request."""
+    checkpoint()
+    budget = _current.get()
+    if budget is None:
+        return maximum
+    remaining = budget[0] - time.monotonic()
+    if remaining < .001:
+        raise ReadStopped('Read deadline exceeded')
+    return min(maximum, remaining)
+
+
 @contextmanager
 def read_lock(lock):
     started = time.monotonic()
@@ -84,6 +97,26 @@ def read_lock(lock):
         waited = time.monotonic() - started if waited is None else waited
         if waited >= 1:
             event('read_lock_wait', duration_ms=round(waited * 1000, 2), acquired=acquired)
+
+
+@contextmanager
+def read_flight(lock, flights, key):
+    """Serialize matching reads. Keep the lock while any reader holds or awaits it,
+    even if the corresponding cache entry is evicted during the read.
+    """
+    with lock:
+        entry = flights.get(key)
+        if entry is None:
+            entry = flights[key] = [threading.Lock(), 0]
+        entry[1] += 1
+    try:
+        with read_lock(entry[0]):
+            yield
+    finally:
+        with lock:
+            entry[1] -= 1
+            if not entry[1]:
+                flights.pop(key)
 
 
 def read_reply(reply, timeout):

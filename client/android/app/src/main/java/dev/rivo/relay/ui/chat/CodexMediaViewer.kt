@@ -50,9 +50,6 @@ internal fun generatedImageSource(message: NativeMessage, assets: Map<NativeMedi
     }
 }
 
-internal fun gallerySources(messages: List<NativeMessage>, cwd: String, assets: List<org.json.JSONObject> = emptyList()): List<String> =
-    NativeGalleryCache().sources(messages, cwd, nativeMediaIndex(assets))
-
 @Composable
 internal fun CodexImageGallery(source: String, origin: Rect = Rect.Zero, onSave: (String) -> Unit,
     onShare: (String) -> Unit, onDismiss: () -> Unit) {

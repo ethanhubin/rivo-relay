@@ -56,16 +56,14 @@ import dev.rivo.relay.ui.common.PinIcon
 import dev.rivo.relay.ui.theme.*
 
 /** Layout and selection interactions adapted from QiGuang SessionScreens, using Relay identities. */
-@Suppress("UNUSED_PARAMETER")
 @Composable
 fun SessionsScreen(projectName: String, threads: List<ThreadSummary>, loading: Boolean, canCreate: Boolean,
-    onBack: () -> Unit, onThread: (ThreadSummary) -> Unit, onNew: () -> Unit, onRefresh: () -> Unit,
+    onBack: () -> Unit, onThread: (ThreadSummary) -> Unit, onNew: () -> Unit,
     onPin: (ThreadSummary, Boolean) -> Unit = { _, _ -> },
     archived: Boolean = false, onArchivedChanged: ((Boolean) -> Unit)? = null,
     onArchive: ((List<ThreadSummary>, Boolean) -> Unit)? = null,
     onDelete: ((List<ThreadSummary>) -> Unit)? = null,
     unreadThreadIds: Set<String> = emptySet(), usage: CodexUsage? = null,
-    usageLoading: Boolean = false, usageError: String? = null, onRefreshUsage: (() -> Unit)? = null,
     projectKey: String = projectName,
     pendingConversations: List<PendingConversation> = emptyList(), canDiscardPending: Boolean = true,
     onResumePending: (String) -> Unit = {}, onDiscardPending: (String) -> Unit = {},

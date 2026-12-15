@@ -201,6 +201,7 @@ class OwnedWriter(NativeConnection):
             env['CODEX_HOME'] = str(self.codex_home)
             if os.name == 'nt' and self.descriptor.get('windowsSandboxPackageFamily'):
                 env['CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY'] = self.descriptor['windowsSandboxPackageFamily']
+            transport = None
             try:
                 spawn = subprocess.Popen
                 options = {'start_new_session': True}
@@ -217,7 +218,7 @@ class OwnedWriter(NativeConnection):
                     cwd=str(self.codex_home), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL, text=True, encoding='utf-8', errors='replace', **options)
                 self._identity = WriterProcesses(self.codex_home).identity(self.process.pid)
-                self._socket = _ProcessSocket(self.process)
+                transport = self._socket = _ProcessSocket(self.process)
                 self.generation = uuid.uuid4().hex
                 reader = threading.Thread(target=self._read, args=(self._socket, self.generation), daemon=True,
                                           name='rivo-owned-writer-reader')
@@ -236,7 +237,9 @@ class OwnedWriter(NativeConnection):
                 self._ready = True
                 return self.status()
             except Exception:
-                if self.process is not None and self._socket is None and self.process.poll() is None:
+                # EOF clears _socket before closing stdin. Once the transport
+                # exists, never wrap those pipes again during startup cleanup.
+                if self.process is not None and transport is None and self.process.poll() is None:
                     _ProcessSocket(self.process).close()
                 super().close()
                 raise
@@ -307,6 +310,8 @@ class StdioMetadata:
                 self._descriptor['windowsSandboxPackageFamily'] = family
         self._writer = self._create()
         self._closed = False
+        self._usage_lock = threading.Lock()
+        self._inflight = 0
 
     def _create(self):
         return OwnedWriter(self._descriptor, lambda event: self.on_event(event))
@@ -331,7 +336,23 @@ class StdioMetadata:
         return self._writer.native_host_info()
 
     def request(self, *args, **kwargs):
-        return self._writer.request(*args, **kwargs)
+        with self._usage_lock:
+            if self._closed:
+                raise CodexError('原生查询连接已更换，请重试', code='history_changed', http_status=409)
+            self._inflight += 1
+        try:
+            return self._writer.request(*args, **kwargs)
+        finally:
+            with self._usage_lock:
+                self._inflight -= 1
+
+    def retire_if_idle(self):
+        # Background reads may outlive their HTTP request.
+        with self._usage_lock:
+            if self._closed or self._inflight:
+                return False
+            self._closed = True
+            return True
 
     def respond(self, *args, **kwargs):
         return self._writer.respond(*args, **kwargs)
@@ -355,7 +376,7 @@ class SessionWriters:
         self._closed = False
         self._metadata_start_lock = threading.Lock()
         self._reconnect_thread = None
-        self.metadata.on_event = lambda event: self._event(self.metadata, event)
+        metadata.on_event = lambda event: self._event(metadata, event)
 
     def start(self):
         if self._closed:
@@ -400,6 +421,27 @@ class SessionWriters:
             if any(w.identity_failed for w in writers):
                 return 'native_host_unverified'
         return None
+
+    def replace_idle_metadata(self, candidate, expected, executable):
+        """Exchange only the query transports. The caller closes the spare pool."""
+        with self._metadata_start_lock, self._lock, candidate._lock:
+            old, new = self.metadata, candidate.metadata
+            if (self._closed or candidate._closed or old.generation != expected
+                    or old.codex_home != new.codex_home or candidate._requests
+                    or any(source is old for source, *_ in self._requests.values())
+                    or not new.status().get('connected') or new._writer.image is None
+                    or candidate.stdio_issue(executable)
+                    or old._writer.image in (None, new._writer.image)):
+                return False
+            if not old.retire_if_idle():
+                return False
+            # A late EOF must never be attributed to the new transport. Session
+            # writers and their pending interactions retain their generations.
+            self._retired[old] = old.generation
+            old.on_event = lambda _: None
+            new.on_event = lambda event: self._event(new, event)
+            self.metadata, candidate.metadata = new, old
+            return True
 
     def loaded_child_blocker(self):
         # A session process can also own subagents without a separate entry

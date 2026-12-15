@@ -9,8 +9,6 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
@@ -73,12 +71,9 @@ import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.input.pointer.util.addPointerInputChange
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.boundsInWindow
-import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -93,7 +88,6 @@ import androidx.compose.ui.window.DialogWindowProvider
 import coil.compose.AsyncImage
 import coil.compose.AsyncImagePainter
 import coil.imageLoader
-import coil.decode.VideoFrameDecoder
 import coil.request.CachePolicy
 import coil.request.ImageRequest
 import coil.size.Size
@@ -121,28 +115,6 @@ internal data class ImageViewerSource(
   val initialIndex: Int,
   val origin: Rect,
 )
-
-@Composable
-internal fun AttachmentImageViewer(
-  sources: List<String>,
-  initialIndex: Int,
-  onDismiss: () -> Unit,
-) {
-  if (sources.isEmpty()) return
-  FullScreenImage(
-    image =
-      ImageViewerSource(
-        items = sources.map { source -> ImageViewerItem(source, source) },
-        initialIndex = initialIndex.coerceIn(sources.indices),
-        origin = Rect.Zero,
-      ),
-    onDismiss = onDismiss,
-    onSave = null,
-    onReversePrompt = { _, _ -> error("附件图片不支持提示词反推") },
-    onGenerationInfo = { error("附件图片没有生成信息") },
-    onCopyPrompt = {},
-  )
-}
 
 private sealed interface ReversePromptState {
   data object Loading : ReversePromptState
@@ -1112,75 +1084,3 @@ private fun ImageViewerAction(
 
 internal fun lerp(start: Float, end: Float, fraction: Float): Float =
   start + (end - start) * fraction
-
-@Composable
-internal fun VideoPreview(
-  source: String,
-  previewSource: String?,
-  onOpen: (preview: String?, original: String, origin: Rect) -> Unit,
-) {
-  val context = LocalContext.current
-  val mediaClient = LocalCodexMediaClient.current
-  val density = LocalDensity.current
-  val windowSize = LocalWindowInfo.current.containerSize
-  val maxWidth = with(density) { windowSize.width.toDp() * (2f / 3f) }
-  val maxHeight = with(density) { windowSize.height.toDp() * (2f / 3f) }
-  var videoBounds by remember(source) { mutableStateOf(Rect.Zero) }
-  var videoAspectRatio by remember(source, previewSource) { mutableFloatStateOf(16f / 9f) }
-  val previewWidth = minOf(maxWidth, maxHeight * videoAspectRatio)
-  val previewHeight = previewWidth / videoAspectRatio
-  val previewModel =
-    previewSource
-      ?: ImageRequest.Builder(context)
-        .data(source)
-        .decoderFactory(VideoFrameDecoder.Factory())
-        .build()
-
-  Surface(
-    modifier =
-      Modifier.size(previewWidth, previewHeight)
-        .onGloballyPositioned { videoBounds = it.boundsInWindow() }
-        .clickable { onOpen(previewSource, source, videoBounds) }
-        .testTag("video_preview"),
-    shape = RoundedCornerShape(14.dp),
-    color = Color.Black,
-  ) {
-    Box(contentAlignment = Alignment.Center) {
-      AsyncImage(
-        imageLoader = mediaClient?.imageLoader ?: context.imageLoader,
-        model = previewModel,
-        contentDescription = "视频预览图",
-        onSuccess = { state ->
-          val drawable = state.result.drawable
-          val width = drawable.intrinsicWidth
-          val height = drawable.intrinsicHeight
-          if (width > 0 && height > 0) {
-            videoAspectRatio = width.toFloat() / height.toFloat()
-          }
-        },
-        modifier = Modifier.fillMaxSize(),
-        contentScale = ContentScale.Fit,
-      )
-      Surface(
-        shape = CircleShape,
-        color = Color.Black.copy(alpha = 0.68f),
-        contentColor = Color.White,
-      ) {
-        Text(
-          "▶",
-          modifier = Modifier.padding(start = 17.dp, end = 14.dp, top = 11.dp, bottom = 11.dp),
-          style = MaterialTheme.typography.titleLarge,
-        )
-      }
-      Text(
-        "点击全屏播放",
-        modifier =
-          Modifier.align(Alignment.BottomStart)
-            .background(Color.Black.copy(alpha = 0.62f))
-            .padding(horizontal = 9.dp, vertical = 5.dp),
-        style = MaterialTheme.typography.labelSmall,
-        color = Color.White,
-      )
-    }
-  }
-}

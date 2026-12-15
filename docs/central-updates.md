@@ -12,15 +12,15 @@ App 与节点独立升级，发布成功不表示所有绑定节点已升级。�
 - 切换前原子关闭请求准入，检查队列、待确认提交、自有会话 writer、原生活动任务和目标；忙碌或状态不明就延后。不会中止任务来强制更新。
 - 停止自己管理的 Relay 和连接器，备份 SQLite，启动新版本；新版本在本地节点身份、版本、原生连接和 VPS 连接检查通过前不接收业务请求。失败恢复数据库和旧版；中途断电留有 pending 状态，下次启动先恢复。启动崩溃、损坏包隔离；临时网络/就绪超时采用有上限的退避重试，详见下方诊断与恢复。
 - 保留 workspace 路径、数据库、登录与网关凭据，节点 ID 不变。不会停止外部 Codex Desktop/原生 daemon；Relay 自有的空闲 CLI 子进程随 Relay 生命周期退出。
-- 分发协议保持 1；代理修订号独立记录。节点包不会自行替换 bootstrap；本次提供显式停机升级与回滚命令，不能把节点升级成功当作代理已升级。
+- 分发协议保持 1；代理修订号独立记录。节点包不会自行替换 bootstrap；代理需单独安排停机升级与回滚。
 
 ## 一次性部署
 
-这是协议迁移，旧节点不会凭空获得更新代理。仓库实现并通过本地检查不代表生产网关、其他电脑或手机已经迁移。
+旧节点需先安装更新代理。已有安装按[迁移清单](node-deployment.md#迁移现有节点)处理。
 
-1. VPS：更新 `/opt/rivo-relay` 的服务端代码和必要依赖，保留 `/var/lib/rivo-gateway` 的证书、接入密钥和服务用户，安排重启 `rivo-gateway.service`。此次重启会短暂断开现有中转连接，连接器会重连。原 443 Merge Release 与 Tailscale 服务不变。
-2. 其他电脑：复制本版源码，等待任务完成，停止并禁用原 Relay 和独立连接器的自动启动服务。不要停止 Codex Desktop 或共享 daemon。
-3. 推荐先在旧服务仍运行时用 `--prepare-only` 安装独立 bootstrap，检查依赖准备成功。确认空闲、停止旧服务后，用相同参数将 `--prepare-only` 换成 `--activate` 注册后台服务，缩短停机时间。始终使用**原 workspace 绝对路径**；激活拒绝接管仍占用端口的服务。默认用户服务模式省略这两个选项会一次完成安装和注册；macOS 系统服务必须分阶段准备和激活。
+1. 更新 VPS 上 `/opt/rivo-relay` 的服务端代码和依赖，保留 `/var/lib/rivo-gateway` 的证书、接入密钥及服务用户。重启 `rivo-gateway.service` 会短暂断开中转连接，连接器随后重连。
+2. 在目标机准备独立源码目录和原 workspace 绝对路径。第一次安装可在旧服务运行时用 `--prepare-only` 准备 bootstrap。
+3. 确认空闲后停止旧 Relay 和独立连接器并禁用重复自启动。保留外部 Codex 进程。用原参数将 `--prepare-only` 换成 `--activate`，激活时端口必须空闲。普通用户服务也可以停服后一次安装并注册，macOS 系统服务须分阶段执行。
 
 macOS 登录用户服务 / Linux 示例（macOS 无 GUI 开机服务见下文）：
 
@@ -38,10 +38,10 @@ Windows 示例（使用节点用户的管理员 PowerShell）：
 
 Windows 创建 Limited/S4U 无窗口计划任务；macOS 默认创建登录用户 LaunchAgent，无 GUI 开机启动使用 `--system-service --service-user <原普通用户>`，显式指定 stdio、executable 和 codex-home 绝对路径，以原用户准备、sudo 激活为 LaunchDaemon；Linux 创建用户 systemd 服务，需要注销后运行时另按原部署规范配置 linger。准备成功只表示依赖就绪，激活命令成功只表示服务已注册，须检查 `workspace/auto-update/agent.log`、`node.log`、本地 `/health` 和经 VPS 的手机连接。若安装中断，保留现场检查 bootstrap，安装器不会覆盖已有 bootstrap。
 
-macOS 系统服务的参数、旧 socket 清理及已有 bootstrap 迁移步骤见 [节点部署](node-deployment.md#macos-无-gui-开机服务) 和 [节点迁移提示词](agent-migration-prompt.md)。普通版本发布不会自动转换现有 LaunchAgent。
+macOS 系统服务的参数、旧 socket 清理及已有 bootstrap 迁移步骤见 [迁移现有节点](node-deployment.md#迁移现有节点)与 [macOS 无 GUI 开机服务](node-deployment.md#macos-无-gui-开机服务)。普通版本发布不会自动转换现有 LaunchAgent。
 
 4. 手机覆盖安装一次包含此功能的 APK。之后连接任一已配对 VPS 节点即可检查统一更新；无需额外配置更新源。
-5. 本机主发布节点继续由原发布 CLI 管理，无需同时再装代理，避免两个管理器争用同一节点。
+5. 仍在使用原发布 CLI 的节点由原流程管理，无需同时再装代理，避免两个管理器争用同一节点。
 
 ## 日常发布
 

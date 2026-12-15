@@ -50,8 +50,48 @@ class NativeDownloadTests(unittest.TestCase):
             result = self.prepare()
             self.assertEqual(b'0123', next(result['chunks']))
             self.file.write_bytes(b'X' * len(self.data))
-            with self.assertRaises(CodexError):
+            with self.assertRaises(CodexError) as failure:
                 next(result['chunks'])
+            self.assertEqual('file_changed', failure.exception.code)
+
+    def test_unstable_snapshot_rechecks_metadata_and_recomputes_range(self):
+        old = self.prepare()['etag']
+        original = self.native.request
+        checks = []
+        def changing(method, params, **kwargs):
+            if method == 'fs/getMetadata':
+                checks.append(params['path'])
+            elif method == 'command/exec' and len(checks) == 1:
+                self.file.write_bytes(b'new content')
+                return {'exitCode': 0, 'stdout': '!changed\n'}
+            return original(method, params, **kwargs)
+        with patch.object(self.native, 'request', side_effect=changing):
+            result = self.prepare('bytes=8-', old)
+            self.assertEqual(2, len(checks))
+            self.assertFalse(result['partial'])
+            self.assertNotEqual(old, result['etag'])
+            self.assertEqual(b'new content', b''.join(result['chunks']))
+
+    def test_snapshot_retry_is_bounded_and_only_for_changes(self):
+        for output, status, code, attempts in [
+                ('!changed', 409, 'file_changed', 2), ('!missing', 404, 'file_not_found', 1),
+                ('!denied', 403, 'file_access_denied', 1), ('[]', 503, 'native_protocol', 1)]:
+            with self.subTest(code=code), patch('rivo_relay.codex.native_download._command', return_value=output) as command:
+                with self.assertRaises(CodexError) as failure:
+                    self.prepare()
+                self.assertEqual((status, code), (failure.exception.http_status, failure.exception.code))
+                self.assertEqual(attempts, command.call_count)
+
+    def test_metadata_failures_never_retry_or_run_commands(self):
+        for reason, code in [('No such file or directory (os error 2)', 'file_not_found'),
+                             ('Permission denied (os error 13)', 'file_access_denied'),
+                             ('another error', 'native_rejected')]:
+            error = CodexError(reason, code='native_rejected', http_status=409)
+            with patch.object(self.native, 'request', side_effect=error) as request:
+                with self.assertRaises(CodexError) as failure:
+                    self.prepare()
+                self.assertEqual(code, failure.exception.code)
+                self.assertEqual(1, request.call_count)
 
     def test_invalid_multiranges_and_empty_files(self):
         for header in ('bytes=0-2,4-5', 'items=0-1', 'bytes=-0', 'bytes=99-', 'bytes=8-4', 'bytes=-', 'bytes=' + '9' * 100 + '-'):

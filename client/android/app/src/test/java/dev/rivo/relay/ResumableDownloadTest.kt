@@ -1,11 +1,15 @@
 package dev.rivo.relay
 
 import dev.rivo.relay.data.ResumableDownload
+import dev.rivo.relay.data.ApiException
+import dev.rivo.relay.data.RelayApi
 import kotlinx.coroutines.*
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.RecordedRequest
 import okhttp3.mockwebserver.SocketPolicy
 import org.junit.Assert.*
 import org.junit.Test
@@ -14,6 +18,78 @@ import java.util.concurrent.TimeUnit
 
 class ResumableDownloadTest {
     private val client = OkHttpClient.Builder().retryOnConnectionFailure(false).build()
+
+    @Test fun nodeRestartsBeforeFirstByteOnlyWithAStrongValidator() = runBlocking {
+        val directory = Files.createTempDirectory("relay-download").toFile()
+        try { for (etag in listOf("\"old\"", "W/\"old\"", "\"one\", \"two\"")) MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody("").setHeader("Content-Length", "10").setHeader("ETag", etag)
+                .setSocketPolicy(SocketPolicy.DISCONNECT_AT_END))
+            server.enqueue(MockResponse().setBody("stable"))
+            val api = RelayApi(server.url("/").toString())
+            val result = withTimeout(5000) { runCatching { api.cachedFile(directory, "/sample") { _, _ -> } } }
+            if (etag == "\"old\"") {
+                assertEquals("stable", result.getOrThrow().readText())
+                assertEquals(2, server.requestCount)
+                server.takeRequest()
+                assertNull(server.takeRequest().getHeader("Range"))
+            } else {
+                assertTrue(result.isFailure)
+                assertEquals(1, server.requestCount)
+            }
+        } } finally { directory.deleteRecursively() }
+    }
+
+    @Test fun nodeErrorsAreShownWithoutRetryAndPublicErrorsStayGeneric() = runBlocking {
+        val directory = Files.createTempDirectory("relay-download").toFile()
+        try { MockWebServer().use { server ->
+            val message = "文件仍在变化，请等生成完成后重试"
+            repeat(2) { server.enqueue(MockResponse().setResponseCode(409)
+                .setBody("""{"error":{"code":"file_changed","message":"$message"}}""")) }
+            val api = RelayApi(server.url("/").toString())
+            val node = runCatching { api.cachedFile(directory, "/sample") { _, _ -> } }.exceptionOrNull() as ApiException
+            assertEquals(409, node.status)
+            assertEquals("file_changed", node.code)
+            assertEquals(message, node.message)
+            assertEquals(1, server.requestCount)
+            val request = Request.Builder().url(server.url("/public")).build()
+            val public = runCatching { ResumableDownload.get(directory, "public", "sample", client, request) { _, _ -> } }
+            assertEquals("下载失败：HTTP 409", public.exceptionOrNull()?.message)
+            server.enqueue(MockResponse().setResponseCode(409)
+                .setBody("""{"error":{"code":"native_host_unverified"}}"""))
+            val unverified = runCatching { api.cachedFile(directory, "/sample") { _, _ -> } }.exceptionOrNull() as ApiException
+            assertEquals("native_host_unverified", unverified.code)
+            assertTrue(unverified.message.contains("Codex"))
+            assertEquals(3, server.requestCount)
+        } } finally { directory.deleteRecursively() }
+    }
+
+    @Test fun nodeResumesBrokenBodyOnceAndReplacesBytesOnVersionChange() = runBlocking {
+        val directory = Files.createTempDirectory("relay-download").toFile()
+        val body = "0123456789".repeat(4000)
+        try { for (mode in listOf("same", "changed", "broken")) MockWebServer().use { server ->
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val range = request.getHeader("Range")
+                    if (range == null) return MockResponse().setBody(body).setHeader("ETag", "\"old\"")
+                        .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY)
+                    if (mode == "changed") return MockResponse().setBody("replacement").setHeader("ETag", "\"new\"")
+                    val offset = range.removePrefix("bytes=").removeSuffix("-").toInt()
+                    return MockResponse().setResponseCode(206).setBody(body.substring(offset))
+                        .setHeader("Content-Range", "bytes $offset-${body.lastIndex}/${body.length}").setHeader("ETag", "\"old\"")
+                        .apply { if (mode == "broken") setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY) }
+                }
+            }
+            val api = RelayApi(server.url("/").toString())
+            val result = runCatching { api.cachedFile(directory, "/$mode") { _, _ -> } }
+            if (mode == "broken") assertTrue(result.isFailure)
+            else assertEquals(if (mode == "changed") "replacement" else body, result.getOrThrow().readText())
+            assertEquals(2, server.requestCount)
+            assertNull(server.takeRequest().getHeader("Range"))
+            val resumed = server.takeRequest()
+            assertEquals("\"old\"", resumed.getHeader("If-Range"))
+            assertTrue(resumed.getHeader("Range")!!.startsWith("bytes="))
+        } } finally { directory.deleteRecursively() }
+    }
 
     @Test fun interruptedBodyResumesOnlyWithMatchingStrongValidator() = runBlocking {
         val directory = Files.createTempDirectory("relay-download").toFile()

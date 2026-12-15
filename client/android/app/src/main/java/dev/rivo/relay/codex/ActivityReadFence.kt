@@ -24,14 +24,26 @@ internal class ActivityReadFence {
         else ids.forEach {
             // A delayed versioned notice cannot erase a newer unversioned
             // native completion that arrived while the request was in flight.
-            threads[it] = change.copy(barrier = if (watermark == null) sequence else threads[it]?.barrier ?: 0)
+            val previous = threads[it]
+            val versioned = change.generation.isNotBlank() && change.revision >= 0
+            val newest = when {
+                !versioned -> previous ?: change
+                previous != null && previous.generation == change.generation && previous.revision > change.revision -> previous
+                else -> change
+            }
+            threads[it] = newest.copy(sequence = sequence, barrier = if (versioned) previous?.barrier ?: 0 else sequence)
         }
     }
 
     fun filter(observation: ActivityObservation, requiredThread: String? = null): JSONObject? {
         val (response, started) = observation
         if (global?.let { it.sequence > started && !it.coveredBy(response) } == true) return null
-        val stale = threads.filterValues { it.sequence > started && (it.barrier > started || !it.coveredBy(response)) }.keys
+        val generation = response.string("generation")
+        val revision = response.optLong("revision", -1)
+        val stale = threads.filterValues {
+            it.barrier > started || (it.sequence > started && !it.coveredBy(response)) ||
+                (it.generation == generation && revision >= 0 && it.revision > revision)
+        }.keys
         if (requiredThread in stale) return null
         if (stale.isEmpty()) return response
         // One thread's event cannot discard another thread's authoritative detail.

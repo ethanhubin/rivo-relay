@@ -1,12 +1,34 @@
 """Bounded ephemeral notifications; a gap always requires a native snapshot."""
 from __future__ import annotations
 
+import json
 import threading
 import time
 from collections import deque
 from uuid import uuid4
 
 from .client_projection import client_event
+
+
+def event_frames(cursor, events):
+    """Pack a contiguous EventBus suffix without waiting for future events."""
+    if not events:
+        return
+    epoch, last = cursor.rsplit(':', 1)
+    first = int(last) - len(events) + 1
+    buffer = bytearray()
+    for sequence, event in enumerate(events, first):
+        raw = json.dumps(event, ensure_ascii=False, separators=(',', ':'))
+        frame = f'id: {epoch}:{sequence}\nevent: native\ndata: {raw}\n\n'.encode()
+        if buffer and len(buffer) + len(frame) > 32768:
+            yield bytes(buffer)
+            buffer.clear()
+        if len(frame) >= 32768:
+            yield frame
+        else:
+            buffer.extend(frame)
+    if buffer:
+        yield bytes(buffer)
 
 
 class EventBus:

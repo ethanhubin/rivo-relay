@@ -1,6 +1,7 @@
 """Replacement of the configured Codex binary while its stdio pipes are live."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -135,6 +136,8 @@ class RecoveryTests(unittest.TestCase):
     def test_live_empty_pending_and_active_goal_preserve_writers(self):
         writer = self.bind()
         self.replace()
+        # A healthy query process must not be restarted on every busy check.
+        self.children[0].image = executable_identity(self.exe)
         self.service._active['t'] = 'turn'
         self.assertEqual('waiting_idle', self.recovery.check())
         self.service._active.clear()
@@ -150,6 +153,99 @@ class RecoveryTests(unittest.TestCase):
         self.assertTrue(all(child.closed for child in self.children[1:]))
         self.assertFalse(writer.closed)
         self.assertEqual('recovered', self.recovery.check())
+
+    def test_busy_writer_keeps_turn_and_approval_while_new_work_uses_verified_metadata(self):
+        writer = self.bind()
+        self.service._active['t'] = 'running'
+        self.old._requests['q'] = (writer, writer.generation, 1)
+        old = self.old.metadata
+        old_callback = old.on_event
+        old.request = Mock(return_value={'data': []})
+        generation = self.runtime.generation
+        self.replace()
+        self.assertEqual('metadata_recovered', self.recovery.check())
+        self.assertTrue(self.children[0].closed)
+        self.assertFalse(self.children[1].closed or writer.closed)
+        self.assertEqual(generation, self.runtime.generation)
+        self.assertIs(writer, self.old.history_host_connection('t'))
+        self.assertIs(writer, self.old._requests['q'][0])
+        old_callback({'method': 'turn/started', 'params': {'threadId': 'late', 'turn': {'id': 'x'}}})
+        self.assertEqual({'t': 'running'}, self.service._active)
+        self.assertEqual('native_executable_changed', self.recovery.issue())
+        self.assertEqual('waiting_idle', self.recovery.check())
+        self.assertEqual(2, len(self.children))
+        self.children[1].native_host_info.return_value = {'codexHome': str(self.runtime.codex_home)}
+        self.old.factory = Backend
+        with self.old.auxiliary_connection() as helper:
+            self.assertFalse(helper.closed)
+        self.assertTrue(helper.closed)
+        created = self.runtime.request('thread/start', {})['thread']['id']
+        self.assertTrue(self.old.owns(created))
+        self.assertFalse(writer.request.called)
+        self.assertEqual({'t': 'running'}, self.service._active)
+
+    def test_uncertain_session_only_delays_full_rotation(self):
+        writer = self.bind()
+        self.replace()
+        self.old.metadata.request = Mock(return_value={'data': []})
+        with patch.object(self.service, 'update_blocker', return_value='native_state_unknown'):
+            self.assertEqual('metadata_recovered', self.recovery.check())
+        self.assertEqual('native_state_unknown', self.recovery.blocker)
+        self.assertFalse(writer.closed)
+        self.assertEqual('recovered', self.recovery.check())
+        self.assertTrue(writer.closed)
+        self.assertIsNone(self.recovery.issue())
+
+    def test_query_transport_requires_empty_page_and_no_pending_interaction(self):
+        writer = self.bind()
+        self.replace()
+        self.service._created['t'] = {}
+        metadata = self.old.metadata
+        metadata.request = Mock(side_effect=[{}, {'data': ['sub']}, {'data': [], 'nextCursor': 'more'},
+                                             {'data': []}, {'data': []}])
+        for _ in range(3):
+            self.assertEqual('waiting_idle', self.recovery.check())
+        self.old._requests['q'] = (metadata, metadata.generation, 1)
+        self.assertEqual('waiting_idle', self.recovery.check())
+        self.assertFalse(self.children[0].closed)
+        self.old._requests.clear()
+        self.assertEqual('metadata_recovered', self.recovery.check())
+        self.assertIn('t', self.service._created)
+        self.assertFalse(writer.closed)
+
+    def test_metadata_replacement_rechecks_executable_at_publication(self):
+        self.bind()
+        self.replace()
+        self.service._active['t'] = 'busy'
+        def changed(*args, **kwargs):
+            self.replace(b'third')
+            return {'data': []}
+        self.old.metadata.request = changed
+        self.assertEqual('waiting_idle', self.recovery.check())
+        self.assertFalse(self.children[0].closed)
+        self.assertTrue(self.children[1].closed)
+
+    def test_background_metadata_read_finishes_before_replacement(self):
+        self.bind()
+        self.replace()
+        self.service._active['t'] = 'busy'
+        started, finish = threading.Event(), threading.Event()
+        def request(method, params, **kwargs):
+            if method == 'thread/list':
+                started.set()
+                finish.wait(5)
+            return {'data': []}
+        self.children[0].request = request
+        reader = threading.Thread(target=self.old.metadata.request, args=('thread/list', {}))
+        reader.start()
+        try:
+            self.assertTrue(started.wait(2))
+            self.assertEqual('waiting_idle', self.recovery.check())
+            self.assertFalse(self.children[0].closed)
+        finally:
+            finish.set()
+            reader.join()
+        self.assertEqual('metadata_recovered', self.recovery.check())
 
     def test_running_subagent_and_unknown_state_block_rotation(self):
         writer = self.bind()

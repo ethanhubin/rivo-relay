@@ -16,6 +16,37 @@ class LiveMessageProjectionTests(unittest.TestCase):
     def items(self):
         return self.service._live[('t', 'r')]['items']
 
+    def test_settled_history_skips_copies_but_unpersisted_completion_is_preserved(self):
+        class SettledItems(list):
+            def __deepcopy__(self, memo):
+                raise AssertionError('already settled turn copied')
+        for n in range(100):
+            self.service._live['t', str(n)] = {'id': str(n), 'status': 'completed', 'items': SettledItems()}
+        self.service._pending_terminal.add(('t', '99'))
+        latest = {'id': '100', 'status': 'completed', 'items': [{'id': 'm', 'text': 'final'}]}
+        self.service._live['t', '100'] = latest
+        self.service._pending_terminal.add(('t', '100'))
+        page = [{'id': '99', 'status': 'completed', 'items': []}]
+        result = self.service._merge_live('t', page)
+        self.assertEqual(['99', '100'], [turn['id'] for turn in result])
+        self.assertEqual({('t', '100')}, self.service._pending_terminal)
+        result[-1]['items'][0]['text'] = 'edited'
+        self.assertEqual('final', latest['items'][0]['text'])
+
+    def test_flat_terminal_events_keep_items_and_cannot_stop_a_new_turn(self):
+        for status in ('failed', 'interrupted', 'completed'):
+            self.event('turn/started', turnId=status)
+            self.event('item/agentMessage/delta', turnId=status, itemId='a', delta='keep')
+            self.event('turn/' + status, turnId=status)
+            self.assertNotIn('t', self.service._active)
+            self.event('item/agentMessage/delta', turnId=status, itemId='a', delta='late')
+            live = self.service._live['t', status]
+            self.assertEqual(status, live['status'])
+            self.assertEqual('keep', live['items'][0]['text'])
+            self.event('turn/started', turnId='next-' + status)
+            self.event('turn/' + status, turnId=status)
+            self.assertEqual('next-' + status, self.service._active['t'])
+
     def test_item_completion_keeps_native_order_and_late_delta_cannot_reopen(self):
         self.event('item/started', item={'id': 'a', 'type': 'agentMessage', 'text': ''})
         self.event('item/started', item={'id': 'b', 'type': 'commandExecution', 'status': 'inProgress'})
@@ -92,10 +123,13 @@ class LiveMessageProjectionTests(unittest.TestCase):
         self.assertEqual(0, result['exitCode'])
 
     def test_terminal_turn_error_is_visible_and_late_start_cannot_revive(self):
-        self.event('turn/started', turn={'id': 'r', 'status': 'inProgress', 'items': []})
+        self.event('turn/started', turn={'id': 'r', 'status': 'inProgress', 'startedAt': 1, 'items': []})
         self.event('item/agentMessage/delta', itemId='a', delta='partial')
         self.event('turn/completed', turn={'id': 'r', 'status': 'failed', 'items': [],
                                         'error': {'message': 'native failure'}, 'completedAt': 10})
+        self.event('turn/completed')
+        self.assertEqual(1, self.service._live['t', 'r']['startedAt'])
+        self.assertEqual(10, self.service._live['t', 'r']['completedAt'])
         self.event('item/agentMessage/delta', itemId='a', delta='late')
         self.event('turn/started', turn={'id': 'r', 'status': 'inProgress', 'items': []})
         turn = self.service._merge_live('t', [{'id': 'r', 'status': 'inProgress', 'items': []}])[0]
@@ -107,6 +141,8 @@ class LiveMessageProjectionTests(unittest.TestCase):
     def test_invalid_envelopes_and_indices_do_not_create_fake_turns(self):
         for event in (None, {}, {'method': 'item/started', 'params': []}):
             self.service._event(event)
+        self.event('turn/failed', turn='bad')
+        self.event('turn/interrupted', turn={'id': 'other'})
         self.event('item/agentMessage/delta', itemId='a', delta={'text': 'not text'})
         self.event('item/reasoning/summaryTextDelta', itemId='a', summaryIndex=10**12, delta='bad')
         self.event('item/reasoning/summaryTextDelta', itemId='a', summaryIndex=3, delta='sparse')

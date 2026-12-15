@@ -559,10 +559,17 @@ class ConversationStore(private val directory: File, private val onWrite: (Strin
         synchronized(lock) { read("catalog-${digest(key)}", SNAPSHOT_LIMIT) }
     }
     suspend fun saveCatalog(key: String, value: JSONObject) = withContext(Dispatchers.IO) {
+        val text = value.toString()
+        val size = text.toByteArray().size
+        if (size > SNAPSHOT_LIMIT) return@withContext
+        val name = "catalog-${digest(key)}"
         synchronized(lock) {
-            val text = value.toString()
-            if (text.toByteArray().size <= SNAPSHOT_LIMIT && read("catalog-${digest(key)}", SNAPSHOT_LIMIT)?.toString() != text)
-                write("catalog-${digest(key)}", text)
+            // Compare the serialized cache directly. Re-parsing an entire unchanged
+            // catalog under the shared draft/receipt lock blocks unrelated saves.
+            val previous = file(name)
+            if (previous.isFile && previous.length() == size.toLong() &&
+                runCatching { previous.readText() == text }.getOrDefault(false)) return@synchronized
+            write(name, text)
             prune("catalog-", 20)
         }
     }

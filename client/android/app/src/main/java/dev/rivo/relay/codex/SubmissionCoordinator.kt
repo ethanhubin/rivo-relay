@@ -167,6 +167,7 @@ class SubmissionCoordinator(private val api: RelayApi, private val scope: Corout
         }
     }
     private fun failureMessage(response: JSONObject, label: String): String = when (response.string("errorCode")) {
+        "native_host_unverified" -> NATIVE_HOST_UNVERIFIED_MESSAGE
         "submission_not_received" -> "节点未收到该操作，已解除等待；草稿已保留，请重新发送。"
         "dsh_model_image_unsupported" -> "当前模型不支持图片输入。请切换到支持图片的模型后重试。"
         "dsh_queue_changed" -> "待发消息已变化，请查看刷新后的队列。"

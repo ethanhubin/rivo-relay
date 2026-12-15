@@ -14,6 +14,7 @@ import time
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, unquote, urlsplit, quote
 
+from .events import event_frames
 from .observability import error_code, event, request_id, request_trace, route_kind
 
 from .codex.files import MAX_TRANSFER_BYTES
@@ -122,7 +123,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.connection.settimeout(120)
             try:
-                download = self.app.codex.prepare_download(path, self.headers.get('Range'), self.headers.get('If-Range'))
+                # The gateway waits 120s for headers. Share one deadline across
+                # metadata, interpreter probes and both possible snapshots.
+                with read_budget(self.connection, seconds=105):
+                    download = self.app.codex.prepare_download(path, self.headers.get('Range'), self.headers.get('If-Range'))
             except Exception as error:
                 if getattr(error, 'http_status', None) != 416 or not hasattr(error, 'range_size'):
                     raise
@@ -323,6 +327,7 @@ class Handler(BaseHTTPRequestHandler):
         self._request_id = request_id(self.headers.get("X-Rivo-Request-Id"))
         self._presence_id = None
         self._response_status = None
+        self._file_started = False
         self._error_code = None
         self._read_stop_reason = None
         started = time.monotonic()
@@ -345,7 +350,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.app.presence.end(self._presence_id)
             if gated:
                 self.app.update_gate.leave()
-            if self._read_stop_reason:
+            if self._file_started and self._error_code:
+                outcome = 'transfer_interrupted'
+            elif self._read_stop_reason:
                 outcome = self._read_stop_reason
             elif isinstance(self._response_status, int) and self._response_status >= 400:
                 outcome = 'http_error'
@@ -522,12 +529,17 @@ class Handler(BaseHTTPRequestHandler):
             with read_budget(self.connection) if self.command == "GET" or url.path.endswith("/prediction") else nullcontext():
                 result = self.route(path, query, body, connection)
             self.send_json(200, result)
-        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError) as error:
+            if self._file_started:
+                self._error_code = 'transfer_timeout' if isinstance(error, TimeoutError) else 'client_disconnected'
             self.close_connection = True
         except Exception as error:
             if isinstance(error, ReadStopped):
                 self._read_stop_reason = error.reason
-            if getattr(self, '_file_started', False):
+            if self._file_started:
+                # Headers are already on the wire. Report the failed stream
+                # separately from its original 200/206, without appending JSON.
+                self._error_code = error_code(getattr(error, 'code', None))
                 self.close_connection = True
                 return
             status = getattr(error, "status", getattr(error, "http_status", 400 if isinstance(error, ValueError) else 503))
@@ -543,6 +555,12 @@ class Handler(BaseHTTPRequestHandler):
                 413: "文件超过此操作的大小限制",
             }.get(status, "原生服务连接暂不可用，请检查节点服务")
             message = {
+                'file_changed': '文件仍在变化，请等生成完成后重试',
+                'file_not_found': '节点上找不到文件，请检查文件是否已移动或删除',
+                'file_access_denied': '节点没有权限读取此文件',
+                'not_regular_file': '只能读取普通文件，无法下载目录或符号链接',
+                'file_read_failed': '节点读取文件失败，请检查文件和节点运行环境',
+                'file_reader_unavailable': '节点的文件读取工具不可用，请检查 Python 环境',
                 'handoff_process_unverified': '无法核验持锁进程身份，请检查节点上的 Codex 进程',
                 'handoff_changed': '接管进程、会话锁或确认凭据已变化，请重新发起接管',
                 'handoff_release_failed': '系统拒绝清理会话进程或检查写锁，请刷新会话状态',
@@ -593,10 +611,8 @@ class Handler(BaseHTTPRequestHandler):
                     if select.select([self.connection], [], [], 0)[0]:
                         if not self.connection.recv(1, socket.MSG_PEEK):
                             break
-                if self.app.pairing.authenticate(token) is None:
-                    self.wfile.write(b'event: revoked\ndata: {}\n\n')
-                    self.wfile.flush()
-                    break
+                # The route authenticated this stream. Recheck after every wait
+                # and before any output, including idle heartbeats.
                 cursor, events, reset = self.app.events.read(cursor, timeout=1)
                 if self.app.pairing.authenticate(token) is None:
                     self.wfile.write(b'event: revoked\ndata: {}\n\n')
@@ -604,12 +620,8 @@ class Handler(BaseHTTPRequestHandler):
                     break
                 if reset:
                     self.wfile.write(f"id: {cursor}\nevent: reset\ndata: {{}}\n\n".encode())
-                for index, event in enumerate(events):
-                    # The batch cursor is attached only to the last message,
-                    # so reconnecting midway cannot skip unconsumed events.
-                    prefix = f"id: {cursor}\n" if index == len(events) - 1 else ""
-                    raw = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
-                    self.wfile.write(f"{prefix}event: native\ndata: {raw}\n\n".encode("utf-8"))
+                for block in event_frames(cursor, events):
+                    self.wfile.write(block)
                 if time.monotonic() - heartbeat >= 15:
                     self.wfile.write(b": heartbeat\n\n")
                     heartbeat = time.monotonic()

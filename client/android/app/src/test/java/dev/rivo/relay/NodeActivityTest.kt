@@ -4,6 +4,19 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class NodeActivityTest {
+    @Test fun staleOrMalformedActivityCannotReplaceConfirmedExecution() {
+        val snapshot = org.json.JSONObject("""{"complete":true,"generation":"g","version":2,"revision":7,
+            "knownThreadIds":["t"],"unknownThreadIds":[],"tasks":[{"threadId":"t","status":"running"}]}""")
+        val current = NodeActivity().accept(snapshot)
+        val rows = snapshot.getJSONArray("tasks")
+        snapshot.put("version", 3).put("revision", 6).put("tasks", org.json.JSONArray())
+        assertSame(current, current.accept(snapshot, allowSameVersionReconfirmation = true))
+        snapshot.put("revision", 8)
+        for (bad in listOf(org.json.JSONArray("[null]"), org.json.JSONArray("[{}]"), rows.put(rows.get(0)))) {
+            assertTrue(runCatching { current.accept(snapshot.put("tasks", bad)) }.isFailure)
+        }
+    }
+
     @Test fun localAnswerInvalidatesOwningThread() {
         val event = dev.rivo.relay.data.RelayEvent("native", org.json.JSONObject("""{"method":"relay/interactionAnswered","params":{"threadId":"t"}}"""))
         assertTrue(catalogLifecycleEvent(event))

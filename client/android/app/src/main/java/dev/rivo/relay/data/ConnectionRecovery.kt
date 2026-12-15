@@ -21,13 +21,20 @@ class ConnectionRecovery(private val scope: CoroutineScope, private val probe: s
     private val synchronizedRead: suspend () -> Unit = restored) {
     private val mutable = MutableStateFlow(RecoveryState.CONNECTED)
     val state = mutable.asStateFlow()
-    private var job: Job? = null
+    @Volatile private var job: Job? = null
+    private var syncRequested = false
 
     @Synchronized fun reconnect(manual: Boolean = false, refreshOnHealthy: Boolean = false) {
-        if (job?.isActive == true || (!manual && mutable.value == RecoveryState.DISCONNECTED)) return
+        if (job?.isActive == true) {
+            // A foreground refresh joining a failure probe still needs fresh data.
+            syncRequested = syncRequested || refreshOnHealthy
+            return
+        }
+        if (!manual && mutable.value == RecoveryState.DISCONNECTED) return
+        syncRequested = refreshOnHealthy
         val verifyFirst = !manual && mutable.value == RecoveryState.CONNECTED
         if (!verifyFirst) mutable.value = RecoveryState.CONNECTING
-        job = scope.launch {
+        val round = scope.launch(start = CoroutineStart.LAZY) {
             var connected = false
             try {
                 // A failed business response does not prove that the node is offline.
@@ -35,8 +42,7 @@ class ConnectionRecovery(private val scope: CoroutineScope, private val probe: s
                 if (verifyFirst) {
                     try {
                         withTimeout(timeoutMillis) { probe() }
-                        if (refreshOnHealthy) synchronizedRead()
-                        return@launch // A business failure alone must not trigger global refresh.
+                        connected = true
                     } catch (_: TimeoutCancellationException) {
                         currentCoroutineContext().ensureActive()
                     } catch (_: CancellationException) {
@@ -46,6 +52,15 @@ class ConnectionRecovery(private val scope: CoroutineScope, private val probe: s
                             rejected(e)
                             return@launch
                         }
+                    }
+                    if (connected) {
+                        val refresh = synchronized(this@ConnectionRecovery) {
+                            // Retire a probe with no refresh before another caller can join it.
+                            if (!syncRequested) job = null
+                            syncRequested
+                        }
+                        if (refresh) synchronize(synchronizedRead)
+                        return@launch
                     }
                     mutable.value = RecoveryState.CONNECTING
                 }
@@ -69,11 +84,22 @@ class ConnectionRecovery(private val scope: CoroutineScope, private val probe: s
                     if (attempt < attempts - 1) delay(backoffMillis * (attempt + 1))
                 }
                 mutable.value = if (connected) RecoveryState.CONNECTED else RecoveryState.DISCONNECTED
-                if (connected) restored()
+                if (connected) synchronize(restored)
             } finally {
-                if (mutable.value == RecoveryState.CONNECTING) mutable.value = RecoveryState.DISCONNECTED
+                synchronized(this@ConnectionRecovery) {
+                    if (job === coroutineContext.job && mutable.value == RecoveryState.CONNECTING)
+                        mutable.value = RecoveryState.DISCONNECTED
+                }
             }
         }
+        job = round
+        round.start()
+    }
+
+    private suspend fun synchronize(refresh: suspend () -> Unit) {
+        try { refresh() }
+        catch (e: CancellationException) { throw e }
+        catch (e: Exception) { rejected(e) }
     }
 
     /** Replace obsolete probes/backoff immediately when the OS supplies a new route.

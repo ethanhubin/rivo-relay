@@ -257,7 +257,7 @@ private fun ConnectedApp(node: NodeRuntime, error: String?, setError: (String?) 
     LaunchedEffect(node, route, threadId, session.snapshot, session.stale) {
         if (route == "chat" && !session.stale && session.snapshot?.id == threadId) session.snapshot?.let {
             node.catalog.reconcileSession(it)
-            node.catalog.markRead(it.id, it.updatedAt)
+            if (it.historyReady) node.catalog.markRead(it.id, it.updatedAt)
         }
     }
 
@@ -312,9 +312,8 @@ private fun ConnectedApp(node: NodeRuntime, error: String?, setError: (String?) 
                     activeNode = node,
                     onAddNode = { setError(null); addNode = true }, canAddNode = submission.sending.isEmpty() && previewingThreads.isEmpty())
                 "projects" -> ProjectsScreen(catalog.projects, node.connection.name, catalog.loading, { project -> node.catalog.project(project); route = "sessions"; setError(null) },
-                    { route = "settings"; setError(null) }, { node.catalog.refreshProjects() }, { if (node.capabilities.allows("project.create") && node.catalog.state.value.projectsFresh) addProject = true },
-                    usage = catalog.usage, usageLoading = catalog.usageLoading, usageError = catalog.usageError,
-                    onRefreshUsage = { node.catalog.refreshUsage(true) }, canAdd = projectsWritable && node.capabilities.allows("project.create"),
+                    { node.catalog.refreshProjects() }, { if (node.capabilities.allows("project.create") && node.catalog.state.value.projectsFresh) addProject = true },
+                    usage = catalog.usage, canAdd = projectsWritable && node.capabilities.allows("project.create"),
                     savedNodes = savedNodes, currentBase = node.connection.base, nodeRuntime = node.connection.runtime,
                     pinnedProjectIds = catalog.pinnedProjectIds, onPinProject = node.catalog::setProjectPinned,
                     nodeConnected = when (connectionIndicator) {
@@ -326,7 +325,7 @@ private fun ConnectedApp(node: NodeRuntime, error: String?, setError: (String?) 
                     onSelectNode = selectNode,
                     onAddNode = { setError(null); addNode = true }, canAddNode = submission.sending.isEmpty() && previewingThreads.isEmpty())
                 "sessions" -> SessionsScreen(catalog.selectedProject?.name ?: "会话", catalog.threads.filterNot { thread -> visiblePending.any { node.conversations.pendingThreadId(it.id) == thread.id } }, catalog.loading, writable && submission.forDraft(null) == null && node.capabilities.allows("session.create") && catalog.selectedProject != null && catalog.selectedProject?.id != "__rivo_recent__",
-                    ::back, { openChat(it.id, "sessions") }, { if (writable) node.catalog.state.value.selectedProject?.let { openPending(it) } }, { node.catalog.refreshThreads(force = true) },
+                    ::back, { openChat(it.id, "sessions") }, { if (writable) node.catalog.state.value.selectedProject?.let { openPending(it) } },
                     loadDraftText = { id -> node.conversations.loadDraft(id).text },
                     canManageThreads = threadsWritable, showCreate = catalog.selectedProject?.id != "__rivo_recent__", catalogComplete = catalog.threadsComplete,
                     onPin = { thread, pinned ->
@@ -338,8 +337,8 @@ private fun ConnectedApp(node: NodeRuntime, error: String?, setError: (String?) 
                         if (threadsWritable && node.catalog.state.value.threadsFresh) node.submissions.submitBatch(threads.map {
                             BatchSubmission("/v1/threads/${encoded(it.id)}/delete", JSONObject(), "永久删除会话")
                         })
-                    }, unreadThreadIds = catalog.unreadThreadIds, usage = catalog.usage, usageLoading = catalog.usageLoading,
-                    usageError = catalog.usageError, onRefreshUsage = { node.catalog.refreshUsage(true) }, projectKey = catalog.selectedProject?.id.orEmpty(),
+                    }, unreadThreadIds = catalog.unreadThreadIds, usage = catalog.usage,
+                    projectKey = catalog.selectedProject?.id.orEmpty(),
                     pendingConversations = visiblePending, canDiscardPending = writable,
                     threadBlocked = { submission.forThread(it) != null },
                     draftBlocked = { submission.forDraft(it) != null || submission.forThread(node.conversations.pendingThreadId(it)) != null },

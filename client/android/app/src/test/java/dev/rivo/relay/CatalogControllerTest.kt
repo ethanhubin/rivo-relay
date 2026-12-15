@@ -109,6 +109,8 @@ class CatalogControllerTest {
 
     @Test fun summaryPreservesExecutionAndLateFullCompletesOtherRowsWithoutUndoingDetails() = runBlocking {
         val server = MockWebServer()
+        val summaryStarted = CountDownLatch(1)
+        val releaseSummary = CountDownLatch(1)
         val fullStarted = CountDownLatch(1)
         val releaseFull = CountDownLatch(1)
         val reads = AtomicInteger()
@@ -116,7 +118,11 @@ class CatalogControllerTest {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when (reads.incrementAndGet()) {
                 1 -> MockResponse().setBody(initial)
-                2 -> MockResponse().setBody("""{"threads":[{"id":"r","name":"Renamed","status":"unknown","updatedAt":11},{"id":"q","name":"Queue renamed","status":"unknown","updatedAt":11},{"id":"other","name":"Recent metadata","updatedAt":20}],"catalogComplete":false}""")
+                2 -> {
+                    summaryStarted.countDown()
+                    releaseSummary.await(5, TimeUnit.SECONDS)
+                    MockResponse().setBody("""{"threads":[{"id":"r","name":"Older summary","status":"unknown","updatedAt":11},{"id":"q","name":"Queue renamed","status":"unknown","updatedAt":11},{"id":"other","name":"Recent metadata","updatedAt":20}],"catalogComplete":false}""")
+                }
                 3 -> {
                     fullStarted.countDown(); releaseFull.await(10, TimeUnit.SECONDS)
                     MockResponse().setBody("""{"threads":[{"id":"r","name":"Old full","status":"running","nativeExecution":"running","updatedAt":11},{"id":"q","name":"Old queue","status":"idle","nativeExecution":"idle","updatedAt":11},{"id":"other","name":"Discovered","status":"idle","updatedAt":10}],"catalogComplete":true}""")
@@ -131,6 +137,10 @@ class CatalogControllerTest {
             controller.project(ProjectSummary("p", "P", "/p"))
             withTimeout(3000) { controller.state.first { it.threadsFresh } }
             val refresh = controller.refreshThreads()!!
+            await(summaryStarted)
+            controller.reconcileSession(dev.rivo.relay.data.SessionSnapshot("r", "Renamed", "idle", "",
+                emptyList(), emptyList(), JSONObject(), updatedAt = 11))
+            releaseSummary.countDown()
             await(fullStarted)
             val partial = controller.state.value.threads.associateBy { it.id }
             assertEquals("Renamed", partial.getValue("r").name)
@@ -324,6 +334,8 @@ class CatalogControllerTest {
         server.enqueue(MockResponse().setBody("""{"threads":[{"id":"old","name":"Old"}]}"""))
         server.enqueue(MockResponse().setBody("""{"projects":[]}"""))
         server.enqueue(MockResponse().setBody("""{}"""))
+        server.enqueue(MockResponse().setBody("""{"threads":[{"id":"x"},{"id":"x"}]}"""))
+        server.enqueue(MockResponse().setBody("""{"threads":[],"catalogComplete":false}"""))
         server.start()
         val scope = CoroutineScope(coroutineContext + SupervisorJob())
         val failures = mutableListOf<Throwable>()
@@ -337,8 +349,47 @@ class CatalogControllerTest {
             controller.refreshThreads()?.join()
             assertEquals(listOf("old"), controller.state.value.threads.map { it.id })
             assertTrue(controller.state.value.threadsFresh)
-            assertEquals(1, failures.size)
+            repeat(2) { controller.refreshThreads(includeSummary = false)?.join() }
+            assertEquals(listOf("old"), controller.state.value.threads.map { it.id })
+            assertEquals(3, failures.size)
         } finally { scope.cancel(); server.shutdown() }
+    }
+
+    @Test fun acceptedArchiveFencesOlderReadEvenIfFollowUpFails() = runBlocking {
+        val server = MockWebServer()
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val reads = AtomicInteger()
+        val original = """{"threads":[{"id":"a"},{"id":"b"}]}"""
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest) = when (reads.incrementAndGet()) {
+                1 -> MockResponse().setBody(original)
+                2 -> {
+                    started.countDown()
+                    release.await(5, TimeUnit.SECONDS)
+                    MockResponse().setBody(original)
+                }
+                else -> MockResponse().setBody("{}")
+            }
+        }
+        server.start()
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        val failures = mutableListOf<Throwable>()
+        val controller = CatalogController(api(server), scope, { failures.add(it) })
+        try {
+            controller.project(ProjectSummary("p", "P", "/p"))
+            controller.refreshThreads()?.join()
+            val old = controller.refreshThreads()!!
+            await(started)
+            controller.forgetCreatedThreads(listOf("a"))
+            val followUp = controller.refreshChangedThreads()!!
+            release.countDown()
+            withTimeout(3000) { joinAll(old, followUp) }
+            assertEquals(1, failures.size)
+            assertEquals(listOf("b"), controller.state.value.threads.map { it.id })
+            assertFalse(controller.state.value.threadsComplete)
+            assertFalse(controller.state.value.threadsFresh)
+        } finally { release.countDown(); scope.cancel(); server.shutdown() }
     }
 
     @Test fun partialArchiveOnlyRetiresConfirmedProvisionalThread() = runBlocking {
@@ -359,6 +410,8 @@ class CatalogControllerTest {
             controller.refreshThreads()?.join()
             assertEquals(listOf("b"), controller.state.value.threads.map { it.id })
             controller.setArchived(true)
+            assertFalse(controller.state.value.threadsComplete)
+            assertFalse(controller.state.value.threadsSummaryFresh)
             controller.refreshThreads()?.join()
             assertTrue(controller.state.value.threads.isEmpty())
             controller.setArchived(false)
@@ -415,8 +468,12 @@ class CatalogControllerTest {
             assertTrue(controller.state.value.threads.isEmpty())
             controller.setArchived(false); settled()
             assertEquals("new", controller.state.value.threads.single().id)
+            controller.project(ProjectSummary("p", "P", "/p")); settled()
             now = 120_001
             controller.refreshThreads()?.join()
+            controller.project(ProjectSummary("q", "Q", "/q"))
+            assertTrue(controller.state.value.threads.isEmpty())
+            settled()
             assertTrue(controller.state.value.threads.isEmpty())
         } finally { scope.cancel(); server.shutdown() }
     }
@@ -452,6 +509,7 @@ class CatalogControllerTest {
         val server = MockWebServer()
         repeat(2) { server.enqueue(MockResponse().setBody("""{"threads":[]}""")) }
         server.enqueue(MockResponse().setBody("""{"threads":[{"id":"new","name":"Server title","status":"idle"}]}"""))
+        server.enqueue(MockResponse().setBody("""{"threads":[]}"""))
         server.start()
         val scope = CoroutineScope(coroutineContext + SupervisorJob())
         val controller = CatalogController(api(server), scope, { throw it })
@@ -465,6 +523,8 @@ class CatalogControllerTest {
             assertEquals("new", controller.state.value.threads.single().id)
             controller.refreshThreads()?.join()
             assertEquals("Server title", controller.state.value.threads.single().name)
+            controller.refreshThreads()?.join()
+            assertTrue(controller.state.value.threads.isEmpty())
         } finally { scope.cancel(); server.shutdown() }
     }
 
@@ -874,7 +934,7 @@ class CatalogControllerTest {
         try {
             controller.project(ProjectSummary("p", "P", "/p"))
             withTimeout(3000) { controller.state.first { it.threadsFresh && it.threadsComplete } }
-            val refresh = controller.refreshThreads(force = true)
+            val refresh = controller.refreshThreads()
             await(started)
             assertTrue(controller.state.value.threadsComplete)
             assertEquals("Renamed", controller.state.value.threads.single().name)
