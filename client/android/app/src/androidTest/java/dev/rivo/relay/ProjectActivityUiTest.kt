@@ -39,7 +39,7 @@ class ProjectActivityUiTest {
             RivoTheme {
                 ProjectsScreen(
                     projects = projects, nodeName = "UI 验证", loading = false,
-                    onProject = { selected += it.id }, onConnection = {}, onRefresh = {},
+                    onProject = { selected += it.id }, onRefresh = {},
                     pinnedProjectIds = pins,
                     onPinProject = { id, pinned -> pins = if (pinned) listOf(id) else emptyList() },
                 )
@@ -80,7 +80,6 @@ class ProjectActivityUiTest {
                         nodeName = "UI 验证",
                         loading = false,
                         onProject = { selected += it.id },
-                        onConnection = {},
                         onRefresh = {},
                     )
                 }

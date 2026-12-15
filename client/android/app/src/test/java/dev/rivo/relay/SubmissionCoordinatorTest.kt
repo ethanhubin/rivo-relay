@@ -14,6 +14,20 @@ import org.junit.Test
 import java.io.IOException
 
 class SubmissionCoordinatorTest {
+    @Test fun unverifiedHostExplainsFailedCreationWithoutReplayingIt() = runBlocking {
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        try { MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody("""{"submissionId":"new","status":"failed","errorCode":"native_host_unverified"}"""))
+            val errors = mutableListOf<Throwable>()
+            val coordinator = SubmissionCoordinator(api(server), scope, MemoryVault(), "key", failure = { errors += it })
+            coordinator.submit("/v1/threads", JSONObject(), "新建会话", submissionId = "new") { fail() }
+            idle(coordinator)
+            assertTrue(errors.single().message.orEmpty().contains("Codex"))
+            assertNull(coordinator.state.value.pending)
+            assertEquals(1, server.requestCount)
+        } } finally { scope.cancel() }
+    }
+
     @Test fun neutralInteractionReceiptChecksIdentityIncludingAfterRestart() = runBlocking {
         val server = MockWebServer(); server.start()
         val scope = CoroutineScope(coroutineContext + SupervisorJob())

@@ -1,6 +1,5 @@
 """Bounded, request-cancellable sharing of complete metadata catalog scans."""
 from collections import OrderedDict
-from contextlib import contextmanager
 import copy
 import json
 import threading
@@ -8,7 +7,7 @@ import time
 
 from .connection import CodexError
 from ..observability import event
-from ..read_budget import checkpoint, read_lock
+from ..read_budget import checkpoint, read_flight
 
 
 class ThreadCatalog:
@@ -29,13 +28,13 @@ class ThreadCatalog:
         Later observations compare the same DB query with itself.
         """
         key = (str(self.connection.generation), json.dumps(params, sort_keys=True, separators=(',', ':')))
-        observed = {row['id']: json.dumps(row.get('status'), sort_keys=True) for row in rows}
+        observed = {row['id']: copy.deepcopy(row.get('status')) for row in rows}
         with self._lock:
             prior = self._metadata.get(key)
             cached = self._cache.get(key)
-            cached_rows = {row['id']: row for row in cached[1]} if cached is not None else {}
+            cached_rows = cached[2] if cached is not None else {}
             changed = observed != prior if prior is not None else (
-                any(tid not in cached_rows or status != json.dumps(cached_rows[tid].get('status'), sort_keys=True)
+                any(tid not in cached_rows or status != cached_rows[tid]
                     for tid, status in observed.items()) if cached is not None else key in self._flights)
             self._metadata[key] = observed
             self._metadata.move_to_end(key)
@@ -52,29 +51,15 @@ class ThreadCatalog:
         if str(self.connection.generation) != expected:
             raise CodexError('目录读取时运行时已变化，请刷新', code='native_unavailable')
 
-    @contextmanager
-    def _flight(self, key):
-        # Never evict an in-use lock with the cached data: otherwise a third
-        # reader could start a duplicate scan while two readers still own it.
-        with self._lock:
-            entry = self._flights.setdefault(key, [threading.Lock(), 0])
-            entry[1] += 1
-        try:
-            with read_lock(entry[0]):
-                yield
-        finally:
-            with self._lock:
-                entry[1] -= 1
-                if not entry[1]:
-                    self._flights.pop(key)
-
     def _cached(self, key):
         with self._lock:
             cached = self._cache.get(key)
-            if cached is not None and time.monotonic() < cached[0]:
-                self._cache.move_to_end(key)
-                return copy.deepcopy(cached[1])
-        return None
+            if cached is None or time.monotonic() >= cached[0]:
+                return None
+            self._cache.move_to_end(key)
+        # Published rows are private and never mutated. A large copy must
+        # not block invalidation or readers of unrelated catalogs.
+        return copy.deepcopy(cached[1])
 
     def list(self, params):
         checkpoint()
@@ -89,10 +74,11 @@ class ThreadCatalog:
                 checkpoint()
                 outcome, count = 'hit', len(rows)
                 return rows
-            with self._flight(key):
+            with read_flight(self._lock, self._flights, key):
                 self._generation(generation)
                 rows = self._cached(key)
                 if rows is not None:
+                    self._generation(generation)
                     checkpoint()
                     outcome, count = 'shared', len(rows)
                     return rows
@@ -102,9 +88,13 @@ class ThreadCatalog:
                 self._generation(generation)
                 checkpoint()
                 outcome, count = 'loaded', len(rows)
+                snapshot = copy.deepcopy(rows)
+                statuses = {row['id']: row.get('status') for row in snapshot}
+                self._generation(generation)
+                checkpoint()
                 with self._lock:
                     if revision == self._revision:
-                        self._cache[key] = (time.monotonic() + self.ttl, copy.deepcopy(rows))
+                        self._cache[key] = (time.monotonic() + self.ttl, snapshot, statuses)
                         self._cache.move_to_end(key)
                         while len(self._cache) > self.capacity:
                             self._cache.popitem(last=False)

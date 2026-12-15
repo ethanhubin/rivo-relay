@@ -13,6 +13,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.channels.trySendBlocking
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -22,7 +23,12 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.RequestBody.Companion.asRequestBody
 import org.json.JSONObject
 
-class ApiException(val status: Int, val code: String, override val message: String): IOException(message)
+internal const val NATIVE_HOST_UNVERIFIED_MESSAGE =
+    "节点暂时无法验证 Codex 进程。请稍后重试，若持续失败，请检查节点上的 Codex 更新状态。"
+
+class ApiException(val status: Int, val code: String, message: String): IOException(message) {
+    override val message = if (code == "native_host_unverified") NATIVE_HOST_UNVERIFIED_MESSAGE else message
+}
 data class RelayEvent(val type: String, val payload: JSONObject, val cursor: String? = null)
 
 // A large history response may keep making progress well beyond ten seconds.
@@ -333,7 +339,7 @@ class RelayApi(private val base: String, private val token: String = "", private
     suspend fun cachedFile(cacheDirectory: java.io.File, path: String, progress: (Long, Long) -> Unit): java.io.File = downloadRead {
         ResumableDownload.get(java.io.File(cacheDirectory, "downloads"), "$base\u0000$token", path,
             transfers,
-            request("/v1/files/download?path=" + encoded(path)), progress = progress)
+            request("/v1/files/download?path=" + encoded(path)), nodeDownload = true, progress = progress)
     }
 
     private var sharedImages: coil.ImageLoader? = null
@@ -353,7 +359,7 @@ class RelayApi(private val base: String, private val token: String = "", private
     suspend fun cachedMedia(cacheDirectory: java.io.File, source: String, progress: (Long, Long) -> Unit): java.io.File = downloadRead {
         ResumableDownload.get(java.io.File(cacheDirectory, "downloads"), "$base\u0000$token", "media:$source",
             transfers,
-            mediaRequest(source), nodeErrors = true, progress = progress)
+            mediaRequest(source), nodeDownload = true, progress = progress)
     }
 
     /** PCM chunks are writes: cancellation propagates and the transport never retries. */
@@ -391,7 +397,7 @@ class RelayApi(private val base: String, private val token: String = "", private
                     response.use {
                         if (!response.isSuccessful) throw ApiException(response.code, "stream_failed", "实时连接已中断")
                         val source = response.body?.source() ?: throw IOException("实时响应为空")
-                        trySend(RelayEvent("connected", JSONObject()))
+                        if (trySendBlocking(RelayEvent("connected", JSONObject())).isFailure) return
                         var type = "native"
                         var cursor: String? = null
                         var data = StringBuilder()
@@ -401,7 +407,15 @@ class RelayApi(private val base: String, private val token: String = "", private
                                 line.startsWith("id:") -> line.substringAfter(':').trimStart().takeUnless { '\u0000' in it }?.let { cursor = it }
                                 line.startsWith("event:") -> type = line.substringAfter(':').trim()
                                 line.startsWith("data:") -> { if (data.isNotEmpty()) data.append('\n'); data.append(line.substringAfter(':').trimStart()) }
-                                line.isEmpty() -> { if (data.isNotEmpty()) { if (trySend(RelayEvent(type, JSONObject(data.toString()), cursor)).isFailure) throw IOException("实时缓冲已满，请刷新快照") }; type = "native"; cursor = null; data = StringBuilder() }
+                                line.isEmpty() -> {
+                                    // Only the dedicated OkHttp stream reader waits for backpressure.
+                                    // Closing the flow also releases a sender waiting for capacity.
+                                    if (data.isNotEmpty()) {
+                                        val event = RelayEvent(type, JSONObject(data.toString()), cursor)
+                                        if (trySendBlocking(event).isFailure) return
+                                    }
+                                    type = "native"; cursor = null; data = StringBuilder()
+                                }
                             }
                         }
                     }

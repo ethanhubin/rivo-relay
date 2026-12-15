@@ -10,6 +10,31 @@ from rivo_relay.read_budget import ReadStopped, read_budget
 
 
 class SharedThreadCatalogTests(unittest.TestCase):
+    def test_slow_copy_never_holds_catalog_lock_and_invalidation_wins(self):
+        for hit in (True, False):
+            entered, release = threading.Event(), threading.Event()
+            class SlowRow(dict):
+                def __deepcopy__(self, memo):
+                    if threading.current_thread() is not threading.main_thread():
+                        entered.set()
+                        if not release.wait(3):
+                            raise AssertionError('copy blocked')
+                    return SlowRow(self)
+            loader = Mock(return_value=[SlowRow(id='old')])
+            catalog = ThreadCatalog(SimpleNamespace(generation='one'), loader)
+            if hit:
+                catalog.list({})
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                request = pool.submit(catalog.list, {})
+                try:
+                    self.assertTrue(entered.wait(1))
+                    pool.submit(catalog.invalidate).result(timeout=1)
+                finally:
+                    release.set()
+                self.assertEqual('old', request.result(2)[0]['id'])
+            loader.return_value = [{'id': 'fresh'}]
+            self.assertEqual('fresh', catalog.list({})[0]['id'])
+
     def test_query_generation_expiry_and_copy_isolation(self):
         connection = SimpleNamespace(generation='one')
         loader = Mock(return_value=[{'id': 'thread', 'nested': {'name': 'original'}}])

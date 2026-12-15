@@ -15,6 +15,21 @@ from rivo_relay.codex.sessions import CodexService
 
 
 class HistoryIsolationTests(unittest.TestCase):
+    def test_startup_eof_does_not_reopen_closed_pipes(self):
+        writer = OwnedWriter({'executable': '/fixture/codex', 'codexHome': '/fixture'}, lambda _: None)
+        self.addCleanup(writer.close)
+        def disconnected(*args, **kwargs):
+            writer._socket = None
+            raise CodexError('startup EOF')
+        with patch('subprocess.Popen') as spawn, \
+             patch('rivo_relay.codex.owned_writer.WriterProcesses.identity'), \
+             patch('rivo_relay.codex.owned_writer._ProcessSocket') as transport, \
+             patch.object(writer, '_read'), patch.object(writer, 'request', side_effect=disconnected):
+            spawn.return_value.poll.return_value = None
+            with self.assertRaisesRegex(CodexError, 'startup EOF'):
+                writer.start()
+            transport.assert_called_once()
+
     def test_failed_history_read_keeps_the_running_writer_connected(self):
         metadata = Backend()
         pool = SessionWriters(metadata)

@@ -8,10 +8,10 @@ Android 客户端使用 Kotlin、Compose、StateFlow 和 OkHttp，单个 `:app` 
 
 ```sh
 ./gradlew :app:assembleDebug
-./gradlew :app:testDebugUnitTest
+./gradlew :app:testDebugUnitTest --tests dev.rivo.relay.CatalogControllerTest
 ```
 
-可为 `:app:testDebugUnitTest` 加 `--tests <测试类>` 运行定向测试。APK 位于 `app/build/outputs/apk/debug/`。设备测试包使用 `:app:assembleDebugAndroidTest` 构建，设备检查见[验证指南](../../docs/validation.md)。
+按改动替换测试类的完整包名。只检查设备测试源码能否编译时运行 `./gradlew :app:compileDebugAndroidTestKotlin`。APK 位于 `app/build/outputs/apk/debug/`。设备测试包使用 `:app:assembleDebugAndroidTest` 构建，设备检查见[验证指南](../../docs/validation.md)。
 
 ## 模块职责
 
@@ -28,6 +28,12 @@ Android 客户端使用 Kotlin、Compose、StateFlow 和 OkHttp，单个 `:app` 
 图片支持 JPEG、PNG、WebP，最多 10 张，单张 20 MiB、合计 40 MiB；可裁剪和标注。手机文件通过系统选择器上传，最多 16 个，单文件上限 1 GiB。工作区文件可直接浏览并引用。
 
 文本预览上限 4 MiB，界面最多显示 200,000 个字符；完整文件可保存到手机。语音输入使用节点配置的 ASR。
+
+## 输入区上下文用量
+
+`thread/tokenUsage/updated` 更新会话的 `tokenUsage`。环形图标使用最近一次调用的 `last.totalTokens / modelContextWindow`，保留原始精度，百分比向下取整并限制在 0–100%。提示框显示原始用量与窗口容量。缺少有效数据时隐藏图标，已上报的零仍显示。压缩后用量可以下降。
+
+统计不计未发送草稿，也不使用会话累计消耗。参考 [Codex 的用量定义](https://github.com/openai/codex/blob/e58bf8f5233b51e7cd1679d947e3028c1ed91b06/codex-rs/protocol/src/protocol.rs) 和 `ContextUsageTest`。列表、详情和断线恢复见[会话同步](../../docs/session-synchronization.md)。
 
 ## 权限与更新
 

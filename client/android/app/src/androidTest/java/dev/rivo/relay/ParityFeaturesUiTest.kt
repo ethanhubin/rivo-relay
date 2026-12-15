@@ -78,8 +78,8 @@ class ParityFeaturesUiTest {
         val project = ProjectSummary("p", "缓存项目", "/workspace")
         val thread = ThreadSummary("t", "缓存会话", "本地缓存", "idle", "/workspace", "p")
         compose.setContent { RivoTheme { Surface(Modifier.fillMaxSize()) {
-            if (showProjects) ProjectsScreen(listOf(project), "测试节点", false, {}, {}, {}, { writes++ }, canAdd = fresh)
-            else SessionsScreen("缓存项目", listOf(thread), false, fresh, {}, {}, { writes++ }, {},
+            if (showProjects) ProjectsScreen(listOf(project), "测试节点", false, {}, {}, { writes++ }, canAdd = fresh)
+            else SessionsScreen("缓存项目", listOf(thread), false, fresh, {}, {}, { writes++ },
                 onPin = { _, _ -> writes++ }, onArchive = { _, _ -> writes++ })
         } } }
         compose.onNodeWithTag("add_project").assertIsNotEnabled()
@@ -138,7 +138,7 @@ class ParityFeaturesUiTest {
         var archived by mutableStateOf(false)
         var action: Pair<Set<String>, Boolean>? = null
         compose.setContent { RivoTheme { Surface(Modifier.fillMaxSize()) {
-            SessionsScreen("测试项目", threads, false, true, {}, {}, {}, {}, archived = archived,
+            SessionsScreen("测试项目", threads, false, true, {}, {}, {}, archived = archived,
                 onArchivedChanged = { archived = it }, onArchive = { selected, value -> action = selected.map { it.id }.toSet() to value },
                 unreadThreadIds = setOf("a"))
         } } }

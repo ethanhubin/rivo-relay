@@ -15,6 +15,26 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 class NodeSessionSyncTest {
+    @Test fun slowCollectorReceivesBurstInOrderWithoutReconnecting() = runBlocking {
+        MockWebServer().use { server ->
+            val burst = (1..512).joinToString("") { "id: epoch:$it\nevent: native\ndata: {\"n\":$it}\n\n" }
+            server.enqueue(MockResponse().setHeader("Content-Type", "text/event-stream").setBody(burst))
+            val received = mutableListOf<Int>()
+            withTimeout(5000) {
+                api(server).events("").collect { event ->
+                    if (event.type == "connected") delay(150)
+                    else {
+                        val n = event.payload.getInt("n")
+                        assertEquals("epoch:$n", event.cursor)
+                        received += n
+                    }
+                }
+            }
+            assertEquals((1..512).toList(), received)
+            assertEquals(1, server.requestCount)
+        }
+    }
+
     private fun api(server: MockWebServer) = RelayApi(server.url("/").newBuilder().host("127.0.0.1").build().toString())
     private suspend fun await(latch: CountDownLatch) = withContext(Dispatchers.IO) { assertTrue(latch.await(5, TimeUnit.SECONDS)) }
 

@@ -47,7 +47,7 @@ class QueueAndPinUiTest {
         val pinned = normal.copy(id = "pin", name = "置顶会话", pinned = true)
         var action: Pair<String, Boolean>? = null
         compose.setContent { RivoTheme { Surface { SessionsScreen("测试项目", listOf(normal, pinned), false, true,
-            {}, {}, {}, {}, onPin = { t, pin -> action = t.id to pin }) } } }
+            {}, {}, {}, onPin = { t, pin -> action = t.id to pin }) } } }
         assertTrue(compose.onNodeWithTag("thread_pin").fetchSemanticsNode().boundsInRoot.top < compose.onNodeWithTag("thread_normal").fetchSemanticsNode().boundsInRoot.top)
         compose.onNodeWithTag("thread_normal").performTouchInput { longClick() }
         compose.onNodeWithTag("pin_session").performClick()

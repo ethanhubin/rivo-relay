@@ -873,8 +873,6 @@ private fun Offset.toNormalized(bounds: Rect, viewport: Rect): Offset =
     )
     .clampTo(viewport)
 
-private fun Offset.clampNormalized() = Offset(x.coerceIn(0f, 1f), y.coerceIn(0f, 1f))
-
 private fun Offset.clampTo(bounds: Rect) =
   Offset(x.coerceIn(bounds.left, bounds.right), y.coerceIn(bounds.top, bounds.bottom))
 

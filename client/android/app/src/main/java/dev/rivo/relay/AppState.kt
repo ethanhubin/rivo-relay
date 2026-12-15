@@ -316,10 +316,6 @@ class AppViewModel(application: Application): AndroidViewModel(application) {
         wasBackgrounded = false
         mutable.value.node?.recovery?.foreground()
     }
-    fun retryConnection() {
-        mutable.update { it.copy(error = null) }
-        mutable.value.node?.recovery?.reconnect(manual = true)
-    }
     fun disconnect() {
         // Clear the active selection; saved node credentials remain available for switching.
         nodeJob?.cancel(); pairing.forget(); mutable.value = AppState(savedNodes = pairing.saved())

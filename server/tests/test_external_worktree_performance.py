@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 
 from rivo_relay.codex.connection import CodexError
 from rivo_relay.codex.external_worktrees import ExternalWorktrees, _DISCOVER
-from rivo_relay.read_budget import ReadStopped, read_budget, read_lock
+from rivo_relay.read_budget import ReadStopped, read_budget, read_flight, read_lock
 from relay_test_support.files import NativeHost
 
 
@@ -125,7 +125,7 @@ class DiscoveryBoundaryTests(unittest.TestCase):
     def test_cancelled_waiter_does_not_start_another_native_probe(self):
         request = {'projects': [{'id': 'project', 'roots': ['/node/project']}], 'paths': ['/node/worktree']}
         key = ('first', json.dumps(request, sort_keys=True))
-        with self.worktrees._flight(key):
+        with read_flight(self.worktrees._lock, self.worktrees._flights, key):
             with patch('rivo_relay.codex.external_worktrees.node_command') as probe:
                 with self.assertRaises(ReadStopped), read_budget(seconds=.02):
                     self.worktrees.associations(self.threads, self.projects)
@@ -147,7 +147,7 @@ class DiscoveryBoundaryTests(unittest.TestCase):
                 yield
         with ThreadPoolExecutor(max_workers=2) as pool:
             with patch('rivo_relay.codex.external_worktrees.node_command', side_effect=slow) as probe, \
-                    patch('rivo_relay.codex.external_worktrees.read_lock', side_effect=tracked_lock):
+                    patch('rivo_relay.read_budget.read_lock', side_effect=tracked_lock):
                 first = pool.submit(self.worktrees.associations, self.threads, self.projects)
                 try:
                     self.assertTrue(started.wait(2))

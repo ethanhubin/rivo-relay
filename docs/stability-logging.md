@@ -18,9 +18,13 @@
 
 使用 `--codex-runtime stdio` 时，Relay 每 10 秒检查配置路径上的文件是否与启动各子进程时一致。`/health` 的 HTTP 200 表示节点仍在响应。请同时查看 `nativeConnected` 和 `nativeIssue`。检测到可执行文件已替换（`native_executable_changed`）、路径暂不可用（`native_executable_unavailable`）或进程身份校验失败（`native_host_unverified`）时，节点将 `nativeConnected` 报为 false。`/internal/monitor` 使用同一口径。
 
-只有检测到文件替换才会尝试自动切换。Relay 先启动并核验新的本机 Codex 进程，确认请求、队列、提交、会话、子任务和持续目标均允许切换后，才关闭自己持有的旧进程。待审批、尚未发送首条消息的会话、状态不明或节点正在升级时会暂缓。切换不会重发任务，也不会重启桌面端或外部守护进程。
+只有检测到文件替换才会尝试自动切换。Relay 先核验新进程，并检查请求、队列、提交及节点升级状态。会话、子任务和持续目标全部空闲后，才能整体切换。切换不会重发任务，也不会重启桌面端或外部守护进程。
 
-在托管节点的 `workspace/auto-update/node.log` 中查找 `stdio_recovery`。出现 `waiting_idle` 时检查未完成的工作，`recovered` 表示连接已切换。恢复验收应再读取原会话，核对历史状态和任务回执。
+在托管节点的 `workspace/auto-update/node.log` 中查找 `stdio_recovery`。
+
+- `waiting_idle` 表示暂缓切换。检查 `reason` 及未完成的工作。
+- `metadata_recovered` 表示仅切换了查询进程。旧会话忙、待审批、尚未发送首条消息或状态未明时，若查询进程未加载会话、没有进行中的读取或交互，Relay 可先恢复文件下载和新建会话。已有会话仍用原进程，健康检查会继续报告版本变化。
+- `recovered` 表示整体切换完成。再检查 `nativeConnected`，读取原会话，核对历史状态和任务回执。
 
 ## 读取拥堵保护
 

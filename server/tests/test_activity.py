@@ -48,6 +48,31 @@ class ActivityTests(unittest.TestCase):
         registry.observe_execution('t', 'running', token=registry.read_token())
         self.assertEqual([], registry.tasks['t']['responseKinds'])
 
+    def test_writer_loss_only_fences_listed_threads_including_running_tasks(self):
+        registry = self.registry()
+        registry.receive(event('turn/started'))
+        registry.receive(event('item/tool/requestUserInput', threadId='other'))
+        token = registry.read_token()
+        registry.receive({'method': 'relay/writerDisconnected', 'params': {'threadIds': []}})
+        self.assertEqual(token.revision, registry.read_token().revision)
+        registry.receive({'method': 'relay/writerDisconnected', 'params': {'threadIds': ['t']}})
+        self.assertEqual(['t'], registry.snapshot()['unknownThreadIds'])
+        self.assertFalse(registry.observe_execution('t', 'running', token=token))
+        self.assertTrue(registry.observe_execution('other', 'waiting', token=token))
+
+    def test_terminal_replay_and_lagging_scan_cannot_revive_the_same_turn(self):
+        registry = self.registry(lambda _: snapshot([{'threadId': 't', 'turnId': 'one', 'status': 'running'}]))
+        registry.receive(event('turn/started'))
+        registry.receive(event('turn/failed'))
+        registry.receive(event('turn/failed'))
+        self.assertNotIn('t', registry.unknown)
+        self.assertFalse(registry.observe_execution('t', 'running', turn_id='one', token=registry.read_token()))
+        registry.reconcile()
+        self.assertNotIn('t', registry.tasks)
+        registry.receive(event('turn/started', 'two'))
+        registry.reconcile()
+        self.assertEqual('two', registry.tasks['t']['turnId'])
+
     def test_resolution_without_thread_id_invalidates_pending_rows(self):
         for method in ('serverRequest/resolved', 'serverRequest/completed', 'relay/writerDisconnected'):
             registry = self.registry()

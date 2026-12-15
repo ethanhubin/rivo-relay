@@ -27,7 +27,7 @@
 
 E2 独立服务 `/Users/e2/Services/rivo-asr`，模型为 Qwen3-ASR-1.7B-8bit，监听 `127.0.0.1:19092`。`local.rivo-asr` 和 `local.rivo-asr.gateway` 分别管理模型与主动出站连接器，识别服务不开放 E2 公网入站端口。实现与依赖锁位于 `scripts/asr/`；权重、token、gateway.json 留在部署目录。
 
-本机系统管理的 Mac AI 服务仍提供视觉/TTS；ASR 改用 `mac_asr_remote.py` 远程代理，不再导入或加载本机 ASR 模型。私有 `asr-remote.json` 保存兼容入口配置；原文件备份 `mac_agent.py.before-e2-asr`。模型文件保留，未删除。该入口用于既有 QiGuang 等调用，不是 Rivo 节点的路由配置。
+其他应用使用的 `mac_asr_remote.py` 兼容入口与 Rivo 节点路由独立。
 
 ## App 短路线（0.2.108 起）
 

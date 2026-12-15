@@ -139,14 +139,9 @@ class SessionController(private val api: RelayApi, private val scope: CoroutineS
                         }
                         val params = event.payload.optJSONObject("params")
                         val method = event.payload.string("method")
-                        val eventThread = params?.string("sessionId")?.ifBlank { params.string("threadId") }
-                            ?.ifBlank { params.string("conversationId") }
-                            ?.ifBlank { params.optJSONObject("thread")?.string("id").orEmpty() }.orEmpty()
-                        val eventThreads = params?.optJSONArray("threadIds")
                         // Empty threadIds means a metadata-only disconnect. It must not
                         // disable an unrelated live writer or trigger its history reads.
-                        if (eventThread.isNotEmpty() && eventThread != id) return@collect
-                        if (eventThreads != null && (0 until eventThreads.length()).none { eventThreads.optString(it) == id }) return@collect
+                        if (eventThreadIds(event)?.contains(id) == false) return@collect
                         // Ignore only known unrelated metadata. An unscoped ownership,
                         // history or request notification may affect this chat too.
                         if (event.type == "native" && (method == "relay/todos" || method.startsWith("project/"))) return@collect
@@ -182,12 +177,15 @@ class SessionController(private val api: RelayApi, private val scope: CoroutineS
                     }
                 }
             }
-            if (mutable.value.snapshot == null) {
+            // A slow disk read must not delay the first authoritative request.
+            val cachedRead = if (store != null && mutable.value.snapshot == null) launch {
                 try {
-                    val cached = store?.loadSnapshot(id)?.let { withContext(Dispatchers.Default) { sessionSnapshot(it) } }
-                    if (cached != null && isCurrent(id, targetGeneration)) mutable.update { it.copy(snapshot = cached) }
+                    val cached = store.loadSnapshot(id)?.let { withContext(Dispatchers.Default) { sessionSnapshot(it) } }
+                    if (cached != null && isCurrent(id, targetGeneration)) mutable.update {
+                        if (it.snapshot == null && it.stale) it.copy(snapshot = cached) else it
+                    }
                 } catch (e: Exception) { if (e is CancellationException) throw e }
-            }
+            } else null
             signals.trySend(Unit)
             while (isActive) {
                 // Idle, confirmed sessions wait for events or an explicit refresh. Only
@@ -230,6 +228,7 @@ class SessionController(private val api: RelayApi, private val scope: CoroutineS
                         throw ApiException(408, "control_timeout", "会话同步超时，等待重新确认操作权限")
                     if (requestControlEpoch != controlEpoch) { signals.trySend(Unit); continue }
                     if (isCurrent(id, targetGeneration) && requestHistoryEpoch == historyEpoch) {
+                        cachedRead?.cancel()
                         val previous = mutable.value
                         val revisionChanged = head.historyReady && head.nativeRevision != null &&
                             previous.snapshot?.nativeRevision != head.nativeRevision

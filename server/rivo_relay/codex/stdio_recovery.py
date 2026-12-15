@@ -3,9 +3,10 @@ import threading
 
 from ..observability import event
 from ..read_budget import read_budget
+from ..update_gate import NATIVE_UPDATE_BLOCKERS
 from .native_history_host import verify_runtime
 from .native_journal import NativeJournal
-from .owned_writer import SessionWriters, StdioMetadata
+from .owned_writer import SessionWriters, StdioMetadata, executable_identity
 
 
 class StdioRecovery:
@@ -14,6 +15,7 @@ class StdioRecovery:
         self.service = app.codex
         self.runtime = self.service.connection
         self.executable = app.config.codex_executable
+        self.blocker = None
         self.stop = threading.Event()
         self.worker = threading.Thread(target=self._run, name='rivo-stdio-recovery', daemon=True)
 
@@ -27,24 +29,32 @@ class StdioRecovery:
                 state = self.check()
             except Exception as error:
                 state = type(error).__name__
-            if state != last:
-                event('stdio_recovery', outcome=state or 'healthy')
-                last = state
+            if (state, self.blocker) != last:
+                event('stdio_recovery', outcome=state or 'healthy', reason=self.blocker)
+                last = state, self.blocker
 
     def close(self):
         self.stop.set()
         self.worker.join()
 
     def check(self):
+        self.blocker = None
         previous = self.runtime.native
         issue = previous.stdio_issue(self.executable)
         if issue != 'native_executable_changed':
             return issue
-        # Avoid repeatedly starting candidates during a long turn. Recheck
-        # after admission closes, including work not visible in the event cache.
+        # A long turn must keep its writer, but need not strand new sessions
+        # and downloads on a query process whose image has been replaced.
         with self.service._lock:
-            if self.service._active or self.service._created:
-                return 'waiting_idle'
+            if self.service._active:
+                self.blocker = 'native_running'
+            elif self.service._created:
+                self.blocker = 'unstarted_thread'
+        metadata = previous.metadata
+        expected = metadata.generation
+        stale = metadata._writer.image not in (None, executable_identity(self.executable))
+        if self.blocker and not stale:
+            return 'waiting_idle'
         reason = self.app.update_gate.maintenance_blocker(self.app)
         if reason:
             return reason
@@ -79,8 +89,26 @@ class StdioRecovery:
                     previous.close()
                 return True
 
-            if self.app.update_gate.run_when_idle(self.app, blocker, rotate):
+            gate = self.app.update_gate
+            if not self.blocker and gate.run_when_idle(self.app, blocker, rotate):
                 return 'recovered'
+            if not self.blocker:
+                self.blocker = gate.reason
+            if stale and (self.blocker in NATIVE_UPDATE_BLOCKERS or self.blocker == 'unstarted_thread'):
+                def metadata_blocker():
+                    # Metadata reads must never acquire a thread. Require an
+                    # explicit empty page even when a session writer is busy.
+                    result = metadata.request('thread/loaded/list', {'limit': 1}, timeout=2)
+                    if result.get('data') != [] or result.get('nextCursor') is not None:
+                        return 'native_state_unknown'
+                    return None
+
+                def refresh():
+                    return (not self.stop.is_set() and self.runtime.native is previous
+                            and previous.replace_idle_metadata(candidate, expected, self.executable))
+
+                if gate.run_when_idle(self.app, metadata_blocker, refresh):
+                    return 'metadata_recovered'
             return 'waiting_idle'
         finally:
             if self.runtime.native is not candidate:

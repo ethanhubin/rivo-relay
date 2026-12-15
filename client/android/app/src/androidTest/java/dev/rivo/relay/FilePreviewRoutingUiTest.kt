@@ -131,7 +131,7 @@ class FilePreviewRoutingUiTest {
             ThreadSummary("four", "设计产品原型图供审核", "隐藏预览", "idle", "/project", "p"))
         compose.activityRule.scenario.onActivity { it.enableEdgeToEdge() }
         compose.setContent { RivoTheme { Surface(Modifier.fillMaxSize().systemBarsPadding()) {
-            SessionsScreen("Rivo-Relay", threads, false, true, {}, {}, {}, {}, onArchivedChanged = {},
+            SessionsScreen("Rivo-Relay", threads, false, true, {}, {}, {}, onArchivedChanged = {},
                 usage = CodexUsage(listOf(CodexUsageLimit("codex", "Codex", null, CodexUsageWindow(87, 10080, System.currentTimeMillis() / 1000 + 500000)))))
         } } }
         compose.onNodeWithTag("thread_four").assertIsDisplayed()

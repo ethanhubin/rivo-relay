@@ -14,6 +14,7 @@ import ntpath
 import posixpath
 import sys
 
+from ..read_budget import read_timeout
 from .connection import CodexError
 from .host_commands import node_command
 
@@ -64,9 +65,12 @@ def _command(connection, command, cwd, cap=6 * 1024 * 1024):
             failures = []
             for candidate in dict.fromkeys((sys.executable, 'python3', '/opt/homebrew/bin/python3', '/usr/local/bin/python3')):
                 try:
+                    timeout = read_timeout(15)
                     probe = node_command(connection, {'command': [candidate, '-c', 'print("rivo-python-ok")'],
-                        'cwd': cwd, 'timeoutMs': 10000, 'outputBytesCap': 2048}, timeout=15)
+                        'cwd': cwd, 'timeoutMs': min(10000, int(timeout * 1000)), 'outputBytesCap': 2048}, timeout=timeout)
                 except CodexError as error:
+                    if error.code != 'native_rejected':
+                        raise
                     failures.append(str(error)); continue
                 if probe.get('exitCode') == 0 and probe.get('stdout', '').strip() == 'rivo-python-ok':
                     cached = (generation, candidate)
@@ -74,10 +78,11 @@ def _command(connection, command, cwd, cap=6 * 1024 * 1024):
                     break
                 failures.append(f"{candidate}: exit={probe.get('exitCode')}: {probe.get('stderr', '')[:2048]}")
             else:
-                raise CodexError('节点没有可用的 Python: ' + '\n'.join(failures), code='file_read_failed', http_status=409)
+                raise CodexError('节点没有可用的 Python: ' + '\n'.join(failures), code='file_reader_unavailable')
         command = [cached[1], *command[1:]]
+    timeout = read_timeout(130)
     result = node_command(connection, {'command': command, 'cwd': cwd,
-        'timeoutMs': 120000, 'outputBytesCap': cap}, timeout=130)
+        'timeoutMs': min(120000, int(timeout * 1000)), 'outputBytesCap': cap}, timeout=timeout)
     if result.get('exitCode') != 0:
         detail = (result.get('stderr') or result.get('stdout') or '无错误输出').strip()[:4096]
         raise CodexError(f"节点文件命令失败 (exit={result.get('exitCode')}): {detail}", code='file_read_failed', http_status=409)

@@ -1,11 +1,8 @@
 # Rivo Relay 当前架构
 
-
 ## 产品与系统边界
 
-Android App 延续原生 Codex 的项目、会话、设置、审批与执行，并保留 Rivo 的节点管理、待办、草稿、队列、提醒和更新入口。不另建 OpenAI 登录、项目白名单或一套聊天历史权威；原生提问、审批和项目信任仍生效。进程级强制接管需要展示影响范围并确认，它与普通操作权限审批不同。
-
-一个 App 当前连接一个节点；一个 Python Relay 服务使用一个 SQLite 数据库。没有中央账号、独立队列服务或跨节点执行调度。可选 VPS 网关提供远程中转，部署与连接方式见 [VPS 中转](vps-gateway.md)。单进程 Relay 可以管理多个独立会话 writer；“单进程服务”不等于全部会话共用一个原生 writer。
+Android 每次连接一个节点。Relay 用 SQLite 管理配对、待办、队列和提交核对，原生运行时负责历史、审批和执行。远程连接见 [VPS 中转](vps-gateway.md)。[运行时适配](multi-runtime-architecture.md)介绍 Codex 与 DSH 共用的会话接口。下图展示 Codex 连接。
 
 ```mermaid
 flowchart LR
@@ -25,7 +22,7 @@ flowchart LR
     D --> P
 ```
 
-`RuntimeConnection` 支持 `auto`、`app_server`、`desktop`。当前独立 writer 后端声明 `sessionIsolation`，因此 `auto` 保持 app-server 路径，不会在发现 Desktop 后把 App 会话悄悄迁回共享 writer。显式 `desktop` 模式仍可使用 Desktop 共享连接。已创建或恢复的会话固定到所属后端；失联不意味着可以换连接重发。
+[RuntimeConnection](../server/rivo_relay/codex/runtime.py) 在 `auto` 和 `app_server` 下通过原生 socket 读取元数据，`stdio` 使用指定的 Codex 可执行文件并排斥 `--native-socket`。这些模式使用按会话隔离的 writer。共享 Desktop 连接需显式选用 [desktop 模式](codex-desktop-bridge.md)。断线后按原提交身份核对结果。
 
 ## 技术与目录
 
@@ -34,7 +31,7 @@ flowchart LR
 | 服务端 | Python 3.11+；标准库 HTTP/TLS、SQLite；WebSocket、二维码和 Pillow 媒体处理 |
 | 客户端 | 单个 Android `:app` module；Kotlin/Compose、StateFlow、OkHttp、Coil、Media3、ZXing；JDK 17、SDK 37、minSdk 26 |
 | 通信 | HTTP JSON 与 SSE；原生 Unix WebSocket、Relay 自有 stdio app-server、Desktop protocol-1 bridge |
-| 存储 | SQLite schema 4、事务与迁移校验；手机 Keystore 保护连接凭据，私有存储保存草稿、显示缓存和待核对提交 |
+| 存储 | SQLite 事务与表结构校验；手机 Keystore 保护连接凭据，私有存储保存草稿、显示缓存和待核对提交 |
 | 并发 | 有界 HTTP/SSE、逐会话 operation gate、最多 4 个队列线程、媒体重任务最多 2 个并发槽位 |
 
 主要源码入口：
@@ -46,11 +43,13 @@ server/rivo_relay/
   database.py, submissions.py    # 持久化、提交去重和未知结果核对
   operation_gates.py, queue.py   # 会话操作互斥、待发队列
   media.py, speech.py, todos.py  # 媒体、语音、待办
+  runtime_sessions.py           # 运行时共用的会话入口
+  dsh/                          # DeepSeek Harness 适配
   codex/
     runtime.py, connection.py    # 后端路由、RPC、通知与连接代际
     owned_writer.py, writers.py  # 独立 writer 生命周期、进程身份与交接
     desktop.py, desktop_host.cjs # Desktop bridge 客户端和宿主模块
-    sessions.py, interactions.py# 会话、设置、请求和审批
+    sessions.py, interactions.py # 会话、设置、请求和审批
     session_handoff.py         # 接管、释放、恢复及工作目录重绑定
     history.py                  # 官方分页与严格协议校验
     native_journal.py           # 日志水位核验、读取作用域和收敛
@@ -75,7 +74,7 @@ client/android/app/src/main/java/dev/rivo/relay/
 
 普通离线保留登录；认证失败清除失效连接并回到授权。撤销连接由服务端执行，HTTP 与已有 SSE 都重新验证授权。本机删除保存的凭据不等于撤销服务端连接。
 
-服务默认监听 loopback，非 loopback 监听要求 TLS。本机主节点使用 `http://100.124.150.1:18767`，经 tailnet TCP 转发到 loopback 18765；Android 对该明确 IP 开放 HTTP，其他节点仍要求受信任 HTTPS。节点通过显式配对添加，不自动迁移地址或向其他节点复制凭据；已有 `storageBase` 继续用于隔离草稿、缓存和提醒。请求日志不记录 Bearer、配对链接或正文。
+服务默认监听 loopback，其他监听地址要求 TLS。手机通过显式配对添加节点，按 `storageBase` 隔离草稿、缓存和提醒。旧 Tailscale HTTP 地址仅用于[兼容流程](central-updates.md)。请求日志不记录 Bearer、配对链接或正文。
 
 默认网络改变时，`RelayApi.resetTransport` 在 IO dispatcher 取消旧 GET/SSE、重建连接池并关闭空闲连接；已发出的写请求不因此取消或重发。会话转为 stale，恢复后重新订阅和校准。服务 HTTP worker 按连接占用，不能只移除关闭响应头就宣称具备合适的长连接调度。
 
@@ -134,9 +133,7 @@ Desktop bridge 共享 Desktop 已初始化的 `AppServerConnection`，不是启�
 
 服务 SSE 使用有界缓冲和 epoch/cursor。首连、无效 cursor、缓冲缺口或服务重启触发 reset，客户端重新读取权威状态。节点事件流不按客户端 threadId query 做服务端过滤，消费者按会话归属处理。
 
-`NodeSessionSync` 在当前节点内共用一条活跃 SSE 订阅，供聊天与任务提醒消费者使用；无消费者时停止。对同一 thread、同一同步 epoch 的并发 GET 共用正在执行的 Deferred，所有使用者离开后取消未完成请求。前台控制校准还检查请求开始时间，不借用校准之前已经等待的旧 GET，保留原有超时保护。完成结果不作为后续请求的缓存；事件、断流或显式失效推进 epoch，避免把事件前读到的结果交给事件后的读取。
-
-JSON GET 区分 30 秒无数据进展与 120 秒总时限，会话及后台提醒读取使用同一总时限；持续传输大历史不再因固定 10 秒期限失败。前台响应超过 3 秒仍将控制状态标记为 stale，只有完整快照通过代数和身份校验后才恢复操作。写请求继续使用独立传输设置，不因读取超时而重发。
+`NodeSessionSync` 共享节点事件流和同会话的并发读取。所有使用者离开后取消未完成的请求。JSON GET 的无进展超时为 30 秒，总时限为 120 秒。普通读取变慢不会撤销已核验权限。断流、历史或控制状态失效后必须重新核验，详见[会话同步](session-synchronization.md)。
 
 原生相邻文本通知可在服务端按连接代际、thread、turn、item 和方法合并；结构通知是顺序边界，单合并块有大小限制。`relayOffset` 表示追加前 Unicode code point 数，客户端核验重复、重叠和内容一致性，不能对截断后的文本计算该偏移。
 
@@ -168,10 +165,10 @@ Markdown 语法结果与主题颜色分离，正文、图片引用提取和图�
 
 媒体响应先打开不可变文件描述符，使用该描述符的 fstat、ETag 和范围信息发送，不在发送时重新打开可能被替换或删除的路径。媒体库文件校验缓存同时包含文件身份、尺寸、时间和声明摘要；文件改变时重新核验。原生媒体缓存 key 包含连接 generation，远端公开媒体遵守地址/大小校验；持久媒体库与可淘汰代理缓存分开。
 
-Android Coil 使用鉴权隔离的缓存 key、有界内存缓存和解码尺寸；图库/预览保留节点身份，编辑导出、远端 base64 解码等重工作在 IO/Default。取消或失败的编辑导出清理未交付临时文件。Media3 播放器随页面释放，后台暂停。语音录制、转写及相关交互已进入当前实现，不再沿用早期“排除语音输入”的描述。
+Android Coil 使用鉴权隔离的缓存 key、有界内存缓存和解码尺寸；图库/预览保留节点身份，编辑导出、远端 base64 解码等重工作在 IO/Default。取消或失败的编辑导出清理未交付临时文件。Media3 播放器随页面释放，后台暂停。录制和转写见[语音输入](codex-voice-input.md)。
 
 ## 数据、部署与验证边界
 
 SQLite schema 5 保存配对、连接、提交、待办及完成凭据、队列、观察和工作树登记；空库直接初始化当前结构，已有库仅接受 schema 5；版本 1–4、未来版本及不匹配的表集合明确拒绝，不自动迁移或清空。新增查询索引不改变其历史权威边界。媒体库、派生缓存和手机草稿不等于复制一份原生已完成聊天数据库。手机缓存不能复用旧审批或过期分页身份，未联网确认的缓存页面禁止原生写操作。
 
-主节点更新源、APK 更新检查和签名发布有独立流程；部署 Relay 不应顺带重启用户的 Codex 原生运行时。协议单元测试、模拟器交互、真实节点执行、Desktop UI 双向交接分别验证，不能互相替代。本文不将代码存在、单元测试或局部基准写成当前设备已完成验收的证据。
+[节点部署](node-deployment.md)保留外部原生运行时。[发布 CLI](node-updates.md)负责更新与签名检查。协议、模拟器、真实节点和 Desktop 双向交接的验证范围分别记录，见[验证指南](validation.md)。

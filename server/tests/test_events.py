@@ -4,10 +4,23 @@ from concurrent.futures import ThreadPoolExecutor
 import threading
 import unittest
 
-from rivo_relay.events import EventBus
+from rivo_relay.events import EventBus, event_frames
 
 
 class EventTests(unittest.TestCase):
+    def test_burst_has_per_event_cursors_and_bounded_writes(self):
+        bus = EventBus()
+        for n in range(512):
+            bus.publish({'n': n, 'text': '测试' * 24})
+        cursor, events, _ = bus.read(bus.cursor(0), timeout=0)
+        blocks = list(event_frames(cursor, events))
+        self.assertLess(len(blocks), 10)
+        self.assertTrue(all(len(block) <= 32768 for block in blocks))
+        ids = [line[4:] for line in b''.join(blocks).decode().splitlines() if line.startswith('id: ')]
+        self.assertEqual([bus.cursor(i) for i in range(1, 513)], ids)
+        self.assertEqual(events[51:], bus.read(ids[50], timeout=0)[1])
+        self.assertEqual([], list(event_frames(cursor, [])))
+
     def test_initial_and_foreign_epoch_cursors_require_snapshot(self):
         bus = EventBus(capacity=2)
         bus.publish({"method": "synthetic/item"})

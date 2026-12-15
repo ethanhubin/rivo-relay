@@ -80,6 +80,37 @@ class CodexStateContractTests(unittest.TestCase):
         with self.assertRaises(CodexError): self.respond(before)
         self.assertEqual([], self.native.replies)
 
+    def test_unrelated_writer_and_approval_changes_do_not_retry_this_session(self):
+        view = self.approval()
+        self.events.clear()
+        read_goal = self.service.read_goal
+        def busy_neighbor(*args, **kwargs):
+            self.service._event({'method': 'turn/started', 'params': {'threadId': 'other', 'turnId': 'r'}})
+            self.approval({'threadId': 'other', 'turnId': 'r'}, request_id=8)
+            self.service._event({'method': 'serverRequest/resolved', 'params': {'requestId': 8}})
+            for ids in (['other'], []):
+                self.service._event({'method': 'relay/writerDisconnected', 'params': {'threadIds': ids}})
+            return read_goal(*args, **kwargs)
+        with patch.object(self.service, 'read_goal', side_effect=busy_neighbor) as reads:
+            snapshot = self.service.get_session('thread')
+        self.assertEqual(1, reads.call_count)
+        self.assertEqual([view], snapshot['sessionState']['interactions'])
+        self.assertEqual({'other'}, {e['params']['sessionId'] for e in self.events if e['method'] == 'session/invalidated'})
+        resolved = next(e for e in self.events if e['method'] == 'serverRequest/resolved')
+        self.assertEqual('other', resolved['params']['threadId'])
+
+    def test_control_scope_eviction_and_native_reset_never_restore_an_old_epoch(self):
+        with self.service._lock:
+            start = self.service._session_epoch('thread')
+            self.service._invalidate_control(['thread'])
+            for idx in range(4100):
+                self.service._invalidate_control([str(idx)])
+            self.assertLessEqual(len(self.service._session_epochs), 4096)
+            self.assertGreater(self.service._session_epoch('thread'), start)
+            before = self.service._session_epoch('4099')
+        self.service._event({'method': 'relay/nativeDisconnected', 'params': {'threadId': 'other'}})
+        self.assertGreater(self.service._session_epoch('4099'), before)
+
     def test_resolved_during_snapshot_cannot_restore_old_pending_request(self):
         self.approval()
         read_goal = self.service.read_goal

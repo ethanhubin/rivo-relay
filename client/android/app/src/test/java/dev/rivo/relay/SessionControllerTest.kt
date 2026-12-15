@@ -759,6 +759,38 @@ class SessionControllerTest {
         } finally { controller.close(); scope.cancel(); server.shutdown() }
     }
 
+    @Test fun firstNetworkSnapshotDoesNotWaitForBusyDiskOrRegressToCache() = runBlocking {
+        val directory = java.nio.file.Files.createTempDirectory("relay-busy-cache").toFile()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val store = ConversationStore(directory) { name ->
+            if (name == "todos-state") { entered.countDown(); release.await(10, TimeUnit.SECONDS) }
+        }
+        store.saveSnapshot("t", JSONObject("""{"thread":{"id":"t","name":"cached","turns":[]}}"""))
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest) =
+                if (request.path!!.startsWith("/v1/events")) MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
+                else snapshot("t", "fresh")
+        }
+        server.start()
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        val controller = SessionController(api(server), scope, store = store) { fail(it.message) }
+        val writer = launch { store.saveTodoState(JSONObject().put("version", 1)) }
+        try {
+            await(entered)
+            controller.open("t")
+            withTimeout(3000) { controller.state.first { it.snapshot?.name == "fresh" && !it.stale } }
+            release.countDown()
+            writer.join()
+            store.loadSnapshot("t")
+            assertEquals("fresh", controller.state.value.snapshot?.name)
+        } finally {
+            release.countDown(); writer.join(); controller.close(); scope.cancel()
+            server.shutdown(); directory.deleteRecursively()
+        }
+    }
+
     @Test fun cachedHistoryStaysReadOnlyUntilAnAuthoritativeReadSucceeds() = runBlocking {
         val directory = java.nio.file.Files.createTempDirectory("relay-history-test").toFile()
         val store = ConversationStore(directory)
@@ -881,6 +913,9 @@ class SessionControllerTest {
 
     @Test fun nativeReprojectionCancelsOldPaginationAndCannotRestoreStaleCursor() =
         assertHistoryInvalidationCancelsPagination("event: native\ndata: {\"method\":\"relay/historyInvalidated\",\"params\":{\"threadId\":\"t\",\"reason\":\"native_reprojection\"}}\n\n")
+
+    @Test fun nativeDisconnectWithUnrelatedThreadHintStillInvalidatesHistory() =
+        assertHistoryInvalidationCancelsPagination("event: native\ndata: {\"method\":\"relay/nativeDisconnected\",\"params\":{\"threadId\":\"other\",\"threadIds\":[]}}\n\n")
 
     private fun assertHistoryInvalidationCancelsPagination(invalidationEvent: String) = runBlocking {
         val server = MockWebServer()

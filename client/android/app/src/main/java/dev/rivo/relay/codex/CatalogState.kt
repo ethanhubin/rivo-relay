@@ -22,17 +22,20 @@ data class CatalogState(
 ) { val loading: Boolean get() = projectsLoading || threadsLoading }
 
 internal fun CatalogState.withProjectActivity(activity: NodeActivity): CatalogState {
-    fun projectState(project: ProjectSummary) = project.copy(
-        isRunning = project.id in activity.runningProjectIds)
+    val running = activity.runningProjectIds
+    fun projectState(project: ProjectSummary): ProjectSummary {
+        val active = project.id in running
+        return if (project.isRunning == active) project else project.copy(isRunning = active)
+    }
     return copy(projects = projects.map(::projectState), selectedProject = selectedProject?.let(::projectState))
 }
 
 /** Unverified activity must not overwrite a freshly reconciled detail status. */
 internal fun CatalogState.withNodeActivity(activity: NodeActivity): CatalogState =
     withProjectActivity(activity).copy(
-        threads = threads.map { thread ->
+        threads = if (archived) threads else threads.map { thread ->
             val task = activity.execution(thread.id)
-            if (archived) thread else thread.copy(status = task.status,
+            thread.copy(status = task.status,
                 nativeExecution = task.nativeExecution, hasOutstandingWork = task.hasOutstandingWork,
                 queueDepth = task.queueDepth, deliveryState = task.deliveryState,
                 displayState = task.displayState, recoveryRequired = task.recoveryRequired, responseKinds = task.responseKinds)
@@ -176,7 +179,8 @@ class CatalogController(private val api: RelayApi, private val scope: CoroutineS
 
     fun setArchived(archived: Boolean) {
         if (mutable.value.archived == archived) return
-        mutable.update { it.copy(archived = archived, threads = runtimeThreads[it.selectedProject?.id to archived].orEmpty(), unreadThreadIds = emptySet(), threadsFresh = false) }
+        mutable.update { it.copy(archived = archived, threads = runtimeThreads[it.selectedProject?.id to archived].orEmpty(),
+            unreadThreadIds = emptySet(), threadsFresh = false, threadsComplete = false, threadsSummaryFresh = false) }
         applyThreads(scopeKey()?.let { runtimeThreads[it] }.orEmpty(), fresh = false)
         refreshThreads(coalesceSwitch = true)
     }
@@ -187,11 +191,11 @@ class CatalogController(private val api: RelayApi, private val scope: CoroutineS
         return refreshThreads(includeSummary = false)
     }
 
-    fun refreshThreads(coalesceSwitch: Boolean = false, force: Boolean = false, includeSummary: Boolean = true): Job? {
+    fun refreshThreads(coalesceSwitch: Boolean = false, includeSummary: Boolean = true): Job? {
         val project = mutable.value.selectedProject ?: return null
         val archived = mutable.value.archived
         val cacheKey = "threads:${project.id}:$archived"
-        if (!force && listReadPending && listKey == cacheKey) listJob?.takeIf { it.isActive }?.let { return it }
+        if (listReadPending && listKey == cacheKey) listJob?.takeIf { it.isActive }?.let { return it }
         listJob?.cancel()
         listKey = cacheKey
         listReadPending = true
@@ -204,7 +208,8 @@ class CatalogController(private val api: RelayApi, private val scope: CoroutineS
                 // Rapid project/filter navigation only sends the final selection.
                 if (coalesceSwitch) delay(120)
                 if ((project.id to archived) !in runtimeThreads) try { store?.loadCatalog(cacheKey)?.let {
-                    if (generation == targetGeneration) applyThreads(it.objects("threads").map(::threadSummary), fresh = false)
+                    val cached = parseThreads(it)
+                    if (generation == targetGeneration) applyThreads(cached, fresh = false)
                 } } catch (e: Exception) { if (e is CancellationException) throw e }
                 listReadStartedAt = monotonicMillis()
                 var readDetailVersions = detailVersions.toMap()
@@ -212,17 +217,20 @@ class CatalogController(private val api: RelayApi, private val scope: CoroutineS
                 var response = api.call(threadsPath(project.id, archived) + if (includeSummary) "&view=summary" else "")
                 if (includeSummary) summarySupported = !response.optBoolean("catalogComplete", true)
                 if (includeSummary && summarySupported == true) {
+                    val summary = parseThreads(response)
                     if (generation == targetGeneration && summaryVersion >= appliedSummarySequence) {
                         appliedSummarySequence = summaryVersion
-                        applySummary(response)
+                        applySummary(summary, readDetailVersions)
                     }
                     readDetailVersions = detailVersions.toMap()
                     response = api.call(threadsPath(project.id, archived))
                 }
+                if (!response.optBoolean("catalogComplete", true)) throw java.io.IOException("会话列表尚未完整返回")
+                val parsed = parseThreads(response)
                 if (generation == targetGeneration) listReadPending = false
                 if (generation == targetGeneration) {
                     val existing = mutable.value.threads.associateBy { it.id }
-                    val merged = catalogRows(response, "threads").map(::threadSummary).map { row ->
+                    val merged = parsed.map { row ->
                         val live = existing[row.id]
                         val metadata = if (live != null && live.updatedAt > row.updatedAt)
                             row.copy(name = live.name, preview = live.preview, updatedAt = live.updatedAt) else row
@@ -233,22 +241,28 @@ class CatalogController(private val api: RelayApi, private val scope: CoroutineS
                     // A lifecycle event/new summary may have found rows after
                     // this full scan started. Keep them until the dirty follow-up.
                     val ids = merged.mapTo(mutableSetOf()) { it.id }
+                    // Only rows actually seen in a full response retire creation receipts.
+                    if (!archived) createdThreads.keys.removeAll(ids)
                     val extras = if (listReadDirty) mutable.value.threads.filterNot { it.id in ids } else emptyList()
                     applyThreads(merged + extras, fresh = false)
-                    // Persist reconciled fields rather than the stale full response
-                    // that lost a race to a detail or metadata observation.
-                    val reconciled = merged.associateBy { it.id }
-                    catalogRows(response, "threads").forEach { row -> reconciled[row.string("id")]?.let { live ->
-                        row.put("name", live.name).put("preview", live.preview).put("updatedAt", live.updatedAt)
-                            .put("status", live.status).put("nativeExecution", live.nativeExecution)
-                            .put("deliveryState", live.deliveryState).put("displayState", live.displayState)
-                            .put("queueDepth", live.queueDepth).put("recoveryRequired", live.recoveryRequired)
-                            .put("hasOutstandingWork", live.hasOutstandingWork).put("writerOwner", live.writerOwner)
-                            .put("responseKinds", JSONArray(live.responseKinds.toList()))
-                    } }
                     mutable.update { it.copy(threadsFresh = !listReadDirty, threadsComplete = !listReadDirty, threadsSummaryFresh = listReadDirty) }
+                    // Persist normalized titles, previews and any newer detail fields off the UI thread.
+                    if (store != null && !listReadDirty) try {
+                        withContext(Dispatchers.Default) {
+                            val rows = response.getJSONArray("threads")
+                            merged.forEachIndexed { index, live ->
+                                rows.getJSONObject(index)
+                                    .put("name", live.name).put("preview", live.preview).put("updatedAt", live.updatedAt)
+                                    .put("status", live.status).put("nativeExecution", live.nativeExecution)
+                                    .put("deliveryState", live.deliveryState).put("displayState", live.displayState)
+                                    .put("queueDepth", live.queueDepth).put("recoveryRequired", live.recoveryRequired)
+                                    .put("hasOutstandingWork", live.hasOutstandingWork).put("writerOwner", live.writerOwner)
+                                    .put("responseKinds", JSONArray(live.responseKinds.toList()))
+                            }
+                        }
+                        store.saveCatalog(cacheKey, response)
+                    } catch (e: Exception) { if (e is CancellationException) throw e }
                 }
-                if (generation == targetGeneration && !listReadDirty) try { store?.saveCatalog(cacheKey, response) } catch (e: Exception) { if (e is CancellationException) throw e }
             } catch (e: Exception) { if (e !is CancellationException && generation == targetGeneration) {
                 if (e is ApiException && e.status in setOf(401, 403)) mutable.update { it.copy(threadsFresh = false) }
                 failure(e)
@@ -276,7 +290,8 @@ class CatalogController(private val api: RelayApi, private val scope: CoroutineS
         val events = sync?.let { source -> launch {
             source.events(onInterrupted = { fullRequested = true; signals.trySend(Unit) }).collect { event ->
                 val current = mutable.value
-                if (catalogEventRelevant(event, current.selectedProject?.id, current.threads.mapTo(hashSetOf()) { it.id })) {
+                // Streaming deltas must not walk or allocate a copy of the entire catalog.
+                if (catalogEventRelevant(event, current.selectedProject?.id) { targets -> current.threads.any { it.id in targets } }) {
                     if (catalogMembershipEvent(event)) {
                         if (listReadPending) listReadDirty = true else fullRequested = true
                     }
@@ -309,18 +324,26 @@ class CatalogController(private val api: RelayApi, private val scope: CoroutineS
         } finally { events?.cancel(); signals.close() }
     }
 
-    private fun applySummary(response: JSONObject): Boolean {
-        val summary = catalogRows(response, "threads").map(::threadSummary)
+    private suspend fun parseThreads(response: JSONObject) = withContext(Dispatchers.Default) {
+        catalogRows(response, "threads").mapIndexed { index, row ->
+            if (index % 64 == 0) ensureActive()
+            threadSummary(row)
+        }
+    }
+
+    private fun applySummary(summary: List<ThreadSummary>, readDetailVersions: Map<String, Long>): Boolean {
         val existing = mutable.value.threads.associateBy { it.id }
         val changed = summary.any { it.id !in existing }
         val metadata = summary.map { row -> existing[row.id]?.let { old ->
+            val keepDetail = row.updatedAt < old.updatedAt || detailVersions[row.id] != readDetailVersions[row.id]
             row.withExecution(old).copy(executionMode = old.executionMode, workspace = old.workspace,
                 externalWorkspace = old.externalWorkspace,
-                name = if (row.updatedAt >= old.updatedAt) row.name else old.name,
+                name = if (keepDetail) old.name else row.name,
+                preview = if (keepDetail) old.preview else row.preview,
                 updatedAt = maxOf(row.updatedAt, old.updatedAt))
         } ?: row }
         val combined = (mutable.value.threads + metadata).associateBy { it.id }.values.toList()
-        applyThreads(combined, fresh = mutable.value.threadsFresh && !changed, confirmCreated = false)
+        applyThreads(combined, fresh = mutable.value.threadsFresh && !changed)
         mutable.update { it.copy(threadsComplete = it.threadsComplete && !changed, threadsSummaryFresh = true) }
         return changed
     }
@@ -335,12 +358,15 @@ class CatalogController(private val api: RelayApi, private val scope: CoroutineS
         val version = ++summarySequence
         summaryJob = scope.launch {
             try {
+                val readDetailVersions = detailVersions.toMap()
                 val response = api.call(threadsPath(project.id, archived) + "&view=summary")
                 if (targetGeneration != generation || version < appliedSummarySequence) return@launch
                 summarySupported = !response.optBoolean("catalogComplete", true)
                 if (summarySupported == true) {
+                    val summary = parseThreads(response)
+                    if (targetGeneration != generation || version < appliedSummarySequence) return@launch
                     appliedSummarySequence = version
-                    val changed = applySummary(response)
+                    val changed = applySummary(summary, readDetailVersions)
                     if (changed) {
                         if (listReadPending) listReadDirty = true else refreshThreads(includeSummary = false)
                     }
@@ -370,29 +396,47 @@ class CatalogController(private val api: RelayApi, private val scope: CoroutineS
         createdThreads.putIfAbsent(threadId, CreatedThread(
             ThreadSummary(threadId, "新会话", "", "unknown", "", projectId), monotonicMillis() + 120_000))
         if (mutable.value.selectedProject?.id != projectId || mutable.value.archived) return
-        applyThreads(mutable.value.threads, fresh = mutable.value.threadsFresh, confirmCreated = false)
+        applyThreads(mutable.value.threads, fresh = mutable.value.threadsFresh)
         refreshChangedThreads()
     }
 
     fun forgetCreatedThreads(ids: Collection<String>) {
         val removed = ids.toSet()
+        if (removed.isEmpty()) return
         removed.forEach { createdThreads.remove(it) }
         runtimeThreads.replaceAll { _, rows -> rows.filterNot { it.id in removed } }
-        if (removed.isEmpty()) return
+        // An accepted archive/delete supersedes even a full read already in flight.
+        // The caller requests a new scan after applying the receipt.
+        generation++
+        listJob?.cancel()
+        summaryJob?.cancel()
+        listReadPending = false
+        listReadDirty = false
+        listReadStartedAt = null
         mutable.update { current ->
             val threads = current.threads.filterNot { it.id in removed }
-            current.copy(threads = threads, unreadThreadIds = current.unreadThreadIds - removed)
+            current.copy(threads = threads, unreadThreadIds = current.unreadThreadIds - removed,
+                threadsLoading = false, threadsFresh = false, threadsComplete = false, threadsSummaryFresh = false)
         }
+        scopeKey()?.let { runtimeThreads[it] = mutable.value.threads }
     }
 
-    private fun applyThreads(threads: List<ThreadSummary>, fresh: Boolean, confirmCreated: Boolean = fresh) {
-        if (confirmCreated) threads.forEach { createdThreads.remove(it.id) }
+    private fun applyThreads(threads: List<ThreadSummary>, fresh: Boolean) {
         val current = mutable.value
-        val expired = createdThreads.filterValues { it.expiresAt <= monotonicMillis() }.keys.toSet()
-        createdThreads.keys.removeAll(expired)
+        val expired = createdThreads.filterValues { it.expiresAt <= monotonicMillis() }
+        if (expired.isNotEmpty()) {
+            createdThreads.keys.removeAll(expired.keys)
+            // Expiry can be noticed while a different project is visible.
+            expired.values.map { it.summary.projectId }.distinct().forEach { projectId ->
+                val projectKey = projectId to false
+                runtimeThreads[projectKey]?.let { rows ->
+                    runtimeThreads[projectKey] = rows.filterNot { it.id in expired }
+                }
+            }
+        }
         val key = scopeKey()
         // A successful response is the complete list; failures never reach this path.
-        val authoritative = if (fresh) threads else threads.filterNot { it.id in expired }
+        val authoritative = if (current.archived || expired.isEmpty()) threads else threads.filterNot { it.id in expired }
         val provisional = if (current.archived) emptyList() else createdThreads.values.map { it.summary }.filter {
             it.projectId == current.selectedProject?.id && authoritative.none { thread -> thread.id == it.id }
         }
@@ -539,10 +583,12 @@ internal fun catalogCacheNoticeVisible(route: String, state: CatalogState, onlin
 
 /** Malformed successful responses are failures, never authoritative empty catalogs. */
 private fun catalogRows(response: JSONObject, key: String): List<JSONObject> {
+    val ids = hashSetOf<String>()
     val rows = response.optJSONArray(key) ?: throw java.io.IOException("列表响应缺少 $key")
     return List(rows.length()) { index ->
         val row = rows.optJSONObject(index) ?: throw java.io.IOException("列表响应包含无效条目")
         if (row.string("id").isBlank()) throw java.io.IOException("列表响应缺少条目标识")
+        if (!ids.add(row.string("id"))) throw java.io.IOException("列表响应包含重复条目标识")
         row
     }
 }

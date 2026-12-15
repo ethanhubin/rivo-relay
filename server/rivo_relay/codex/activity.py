@@ -207,6 +207,10 @@ class ActivityRegistry:
                 if tid in membership:
                     self.membership[tid] = membership[tid]
                 row = tasks.get(tid)
+                if row and row.get('status') in ('running', 'waiting') and (tid, row.get('turnId')) in self.terminal:
+                    # A lagging index can still report the turn just finished
+                    # by a native event. Preserve any newer execution/queue.
+                    continue
                 uncertain = tid in unknown and not (tid in self.confirmed_idle and row is None)
                 if uncertain:
                     self.unknown.add(tid)
@@ -285,7 +289,7 @@ class ActivityRegistry:
         self.known.add(tid)
         self.unknown.discard(tid)
 
-    def receive(self, event):
+    def receive(self, event, *, affected_interactions=None):
         method, params = event.get('method'), event.get('params', {})
         if not isinstance(method, str) or not isinstance(params, dict):
             return
@@ -299,8 +303,10 @@ class ActivityRegistry:
             self._generation()
             if event.get('connectionId', self.epoch) != self.epoch:
                 return
-            if self.interactions.receive(event) is False:
-                return
+            if affected_interactions is None:
+                affected_interactions = self.interactions.receive(event)
+                if affected_interactions is False:
+                    return
             if method == 'relay/nativeDisconnected':
                 self.revision += 1
                 self.barrier_revision = self.revision
@@ -316,6 +322,20 @@ class ActivityRegistry:
                 return
             tid = params.get('threadId') or params.get('conversationId') or thread.get('id')
             turn_id = params.get('turnId') or turn.get('id')
+            if method == 'relay/writerDisconnected' and isinstance(params.get('threadIds'), list):
+                lost = {key for key in params['threadIds'] if isinstance(key, str) and key}
+                if isinstance(tid, str) and tid:
+                    lost.add(tid)
+                lost.update(affected_interactions or ())
+                for key in lost:
+                    self._touch(key)
+                    if key in self.known and key not in self.excluded:
+                        self.unknown.add(key)
+                    self.question_unknown.add(key)
+                    self.question_reads.pop(key, None)
+                if lost:
+                    self.wake.set()
+                return
             if isinstance(tid, str) and tid:
                 self._touch(tid)
                 project = params.get('projectId') or thread.get('projectId') or self.membership.get(tid)
@@ -367,6 +387,7 @@ class ActivityRegistry:
                     status = 'running'
                 elif method in ('turn/completed', 'turn/failed', 'turn/interrupted'):
                     # A delayed terminal event must never clear a newer turn.
+                    duplicate = isinstance(turn_id, str) and (tid, turn_id) in self.terminal
                     if isinstance(turn_id, str):
                         self.terminal[(tid, turn_id)] = True
                         while len(self.terminal) > 1024:
@@ -384,7 +405,7 @@ class ActivityRegistry:
                     active_turn = self.turns.get(tid) or self.tasks.get(tid, {}).get('turnId')
                     if turn_id and active_turn == turn_id:
                         self._finish_execution(tid)
-                    elif active_turn is None:
+                    elif active_turn is None and not duplicate:
                         # A terminal event may belong to an older turn. Reconcile
                         # metadata-only activity instead of declaring it idle.
                         self.unknown.add(tid)
@@ -426,10 +447,6 @@ class ActivityRegistry:
             else:
                 self.revision += 1
                 self.barrier_revision = self.revision
-                if method == 'relay/writerDisconnected':
-                    self.question_unknown.update(params.get('threadIds', []))
-                    for lost in params.get('threadIds', []):
-                        self.question_reads.pop(lost, None)
                 if method in ('serverRequest/resolved', 'serverRequest/completed',
                               'relay/writerDisconnected', 'relay/interactionAnswered', 'thread/closed'):
                     # Some runtimes send only a request ID. Until reconciliation,
@@ -454,6 +471,8 @@ class ActivityRegistry:
         with self.lock:
             self._generation()
             if not self._accepts(thread_id, token) or thread_id in self.excluded:
+                return False
+            if status in ('running', 'waiting') and (thread_id, turn_id) in self.terminal:
                 return False
             if status == 'unknown':
                 self._touch(thread_id)

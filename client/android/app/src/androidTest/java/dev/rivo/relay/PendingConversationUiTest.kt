@@ -83,7 +83,7 @@ class PendingConversationUiTest {
         var resumed: String? = null
         var removed: String? = null
         compose.setContent { RivoTheme { Surface(Modifier.fillMaxSize().systemBarsPadding()) {
-            SessionsScreen("同一项目", emptyList(), false, true, {}, {}, {}, {},
+            SessionsScreen("同一项目", emptyList(), false, true, {}, {}, {},
                 pendingConversations = drafts.value, onResumePending = { resumed = it },
                 onDiscardPending = { id -> removed = id; drafts.value = drafts.value.filterNot { it.id == id } })
         } } }

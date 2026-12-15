@@ -58,6 +58,8 @@ class NodeActivitySyncTest {
             withTimeout(8000) { sync.activity.first { it.status("t") == "idle" } }
             assertTrue(reads.get() >= 2)
             collecting.cancelAndJoin()
+            withTimeout(3000) { while (sync.activity.value.confirmed) yield() }
+            assertNull(sync.activity.value.status("t"))
         } finally { scope.cancel(); server.shutdown() }
     }
 

@@ -163,7 +163,7 @@ class NewSessionComposerLayoutUiTest {
         compose.setContent {
             RivoTheme { dev.rivo.relay.ui.chat.ThemedTextContextMenu {
                 Surface(Modifier.fillMaxSize().systemBarsPadding()) {
-                    dev.rivo.relay.ui.sessions.SessionsScreen("项目", emptyList(), false, true, {}, {}, {}, {})
+                    dev.rivo.relay.ui.sessions.SessionsScreen("项目", emptyList(), false, true, {}, {}, {})
                 }
             } }
         }

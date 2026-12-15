@@ -5,11 +5,12 @@ import org.json.JSONObject
 
 /** null is node-wide; an empty set explicitly affects no conversations. */
 internal fun eventThreadIds(event: RelayEvent): Set<String>? {
+    if (event.type in setOf("reset", "connected", "revoked") || event.payload.string("method") == "relay/nativeDisconnected") return null
     val params = event.payload.optJSONObject("params") ?: event.payload
     params.optJSONArray("threadIds")?.let { ids ->
         return (0 until ids.length()).map { ids.optString(it) }.filter(String::isNotBlank).toSet()
     }
-    val id = params.string("threadId").ifBlank { params.string("conversationId") }
+    val id = params.string("sessionId").ifBlank { params.string("threadId") }.ifBlank { params.string("conversationId") }
         .ifBlank { params.optJSONObject("thread")?.string("id").orEmpty() }
     return id.takeIf(String::isNotBlank)?.let(::setOf)
 }
@@ -24,15 +25,16 @@ internal fun notificationRefreshTargets(event: RelayEvent): Set<String>? {
     return if (catalogLifecycleEvent(event) || event.payload.has("id") || method == "relay/submission") eventThreadIds(event) else emptySet()
 }
 
-internal fun catalogEventRelevant(event: RelayEvent, projectId: String?, threads: Set<String>): Boolean {
+internal inline fun catalogEventRelevant(event: RelayEvent, projectId: String?, containsAny: (Set<String>) -> Boolean): Boolean {
     if (!catalogLifecycleEvent(event)) return false
+    if (event.payload.string("method") == "relay/nativeDisconnected") return true
     val params = event.payload.optJSONObject("params")
     val project = params?.string("projectId").orEmpty().ifBlank { params?.optJSONObject("thread")?.string("projectId").orEmpty() }
     if (project.isNotBlank() && projectId != "__rivo_recent__" && project != projectId) return false
     val targets = eventThreadIds(event)
     if (targets?.isEmpty() == true) return false
     // Membership events with no project identity must still discover newly created rows.
-    return catalogMembershipEvent(event) || targets == null || targets.any { it in threads }
+    return catalogMembershipEvent(event) || targets == null || containsAny(targets)
 }
 
 internal data class SubmissionRefresh(val threads: Set<String>, val projects: Boolean, val catalog: Boolean, val todos: Boolean)
