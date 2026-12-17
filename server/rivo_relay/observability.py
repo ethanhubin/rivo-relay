@@ -9,7 +9,7 @@ from contextvars import ContextVar
 _request_trace = ContextVar('request_trace', default=None)
 
 # Only application-defined categories; never log arbitrary upstream error text/codes.
-_ERROR_CODES = frozenset('''read_deadline native_timeout native_unavailable native_rejected
+_ERROR_CODES = frozenset('''read_deadline native_timeout native_unavailable native_rejected native_auth_required
 native_history_unavailable native_response_too_large native_protocol native_method_unsupported node_updating
 workspace_busy workspace_changed workspace_dirty thread_busy writer_unavailable
 workspace_unavailable workspace_rebind_confirmation_required handoff_process_unverified

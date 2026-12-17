@@ -555,6 +555,7 @@ class Handler(BaseHTTPRequestHandler):
                 413: "文件超过此操作的大小限制",
             }.get(status, "原生服务连接暂不可用，请检查节点服务")
             message = {
+                'native_auth_required': 'Codex 登录已失效，请在节点上重新登录后刷新，无需重新配对手机',
                 'file_changed': '文件仍在变化，请等生成完成后重试',
                 'file_not_found': '节点上找不到文件，请检查文件是否已移动或删除',
                 'file_access_denied': '节点没有权限读取此文件',

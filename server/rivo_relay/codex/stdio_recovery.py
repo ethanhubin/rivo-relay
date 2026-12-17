@@ -98,8 +98,7 @@ class StdioRecovery:
                 def metadata_blocker():
                     # Metadata reads must never acquire a thread. Require an
                     # explicit empty page even when a session writer is busy.
-                    result = metadata.request('thread/loaded/list', {'limit': 1}, timeout=2)
-                    if result.get('data') != [] or result.get('nextCursor') is not None:
+                    if not metadata.has_no_loaded_threads():
                         return 'native_state_unknown'
                     return None
 

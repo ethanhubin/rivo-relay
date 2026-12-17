@@ -1,4 +1,5 @@
-"""Replacement of the configured Codex binary while its stdio pipes are live."""
+"""Recovery of Relay-owned stdio transports while other pipes are live."""
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import threading
@@ -9,6 +10,7 @@ from relay_test_support.http import RelayHTTPFixture
 from relay_test_support.native import Backend
 from rivo_relay.app import RelayApp
 from rivo_relay.codex import CodexService
+from rivo_relay.codex.connection import CodexError
 from rivo_relay.codex.owned_writer import StdioMetadata, executable_identity
 from rivo_relay.codex.stdio_recovery import StdioRecovery
 from rivo_relay.config import Config
@@ -22,6 +24,7 @@ class RecoveryTests(unittest.TestCase):
         self.exe = root / 'codex.exe'
         self.exe.write_bytes(b'first')
         self.children = []
+        self.on_new_child = None
 
         def child(metadata):
             writer = Backend()
@@ -31,6 +34,8 @@ class RecoveryTests(unittest.TestCase):
             writer.identity_failed = False
             writer.native_host_info = Mock(return_value={'generation': writer.generation})
             self.children.append(writer)
+            if self.on_new_child:
+                self.on_new_child(writer)
             return writer
 
         factory = patch.object(StdioMetadata, '_create', child)
@@ -48,6 +53,108 @@ class RecoveryTests(unittest.TestCase):
         self.runtime = self.service.connection
         self.old = self.runtime.native
         self.gate = self.app.update_gate
+
+    def expire_login(self, retry):
+        def expired(method, params, **kwargs):
+            if method == 'thread/loaded/list':
+                return {'data': []}
+            raise CodexError('revoked', code='native_auth_required', http_status=409)
+
+        def setup(writer):
+            writer.request = Mock(side_effect=retry)
+
+        self.children[0].request = Mock(side_effect=expired)
+        self.on_new_child = setup
+        verification = patch('rivo_relay.codex.owned_writer.verify_runtime')
+        verification.start()
+        self.addCleanup(verification.stop)
+
+    def test_parallel_usage_reconnects_once_without_blocking_turn_or_approval(self):
+        writer = self.bind()
+        self.service._active['t'] = 'turn'
+        self.old._requests['q'] = (writer, writer.generation, 1)
+        generation = self.runtime.generation
+        late = self.old.metadata.on_event
+        started, finish = threading.Event(), threading.Event()
+        def retry(method, params, **kwargs):
+            self.assertEqual('account/rateLimits/read', method)
+            started.set()
+            self.assertTrue(finish.wait(4))
+            return {'rateLimits': {'primary': {'usedPercent': 9}}}
+        self.expire_login(retry)
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            reads = [executor.submit(self.service.usage) for _ in range(3)]
+            try:
+                self.assertTrue(started.wait(2))
+                live = executor.submit(self.runtime.request, 'thread/read', {'threadId': 't'})
+                self.assertEqual('t', live.result(timeout=2)['thread']['id'])
+            finally:
+                finish.set()
+            for read in reads:
+                self.assertEqual(9, read.result()['rateLimits']['primary']['usedPercent'])
+        self.assertEqual(2, len(self.children))
+        self.assertTrue(self.children[0].closed)
+        self.assertFalse(writer.closed or self.children[1].closed)
+        self.assertEqual(3, self.children[1].request.call_count)
+        self.assertEqual(generation, self.runtime.generation)
+        self.assertIs(writer, self.old.history_host_connection('t'))
+        self.assertIs(writer, self.old._requests['q'][0])
+        late({'method': 'turn/started', 'params': {'threadId': 'late', 'turn': {'id': 'x'}}})
+        self.assertEqual({'t': 'turn'}, self.service._active)
+
+    def test_invalid_login_keeps_old_transport_and_bounds_retries_until_reauthorized(self):
+        self.expire_login([CodexError('revoked', code='native_auth_required')])
+        for _ in range(3):
+            with self.assertRaises(CodexError) as caught:
+                self.service.usage()
+            self.assertEqual('native_auth_required', caught.exception.code)
+        self.assertEqual(2, len(self.children))
+        self.assertTrue(self.children[1].closed)
+        self.assertFalse(self.children[0].closed)
+        self.old.metadata.auth_retry_after = 0
+        self.expire_login([{'rateLimits': {'primary': None}}])
+        self.assertIsNone(self.service.usage()['rateLimits']['primary'])
+        self.assertTrue(self.children[0].closed)
+
+    def test_auth_reconnect_never_closes_busy_metadata(self):
+        self.expire_login(lambda *a, **kw: {'rateLimits': {}})
+        metadata = self.old.metadata
+        self.old._requests['pending'] = (metadata, metadata.generation, 1)
+        self.assertEqual({}, self.service.usage()['rateLimits'])
+        self.old._requests.clear()
+        with patch.object(metadata, 'has_no_loaded_threads', return_value=False):
+            self.assertEqual({}, self.service.usage()['rateLimits'])
+        self.assertIs(metadata, self.old.metadata)
+        self.assertFalse(self.children[0].closed)
+        self.assertTrue(all(c.closed for c in self.children[1:]))
+
+    def test_auth_failure_never_replays_writes_or_non_auth_errors(self):
+        writer = self.bind()
+        failure = CodexError('revoked', code='native_auth_required')
+        writer.request.side_effect = failure
+        with self.assertRaises(CodexError):
+            self.runtime.request('turn/start', {'threadId': 't'})
+        writer.request.assert_called_once()
+        helper = Backend()
+        helper.request = Mock(side_effect=failure)
+        with patch.object(self.old, '_new_writer', return_value=helper), self.assertRaises(CodexError):
+            self.runtime.request('account/rateLimitResetCredit/consume', {'idempotencyKey': 'key'})
+        helper.request.assert_called_once()
+        self.children[0].request = Mock(side_effect=CodexError('timeout', code='native_timeout'))
+        with self.assertRaises(CodexError):
+            self.service.usage()
+        self.assertEqual(1, len(self.children))
+        self.assertFalse(writer.closed)
+
+    def test_explicit_refresh_and_upgrades_do_not_trigger_auth_reconnect(self):
+        self.expire_login([{}])
+        with self.assertRaises(CodexError):
+            self.runtime.request('account/read', {'refreshToken': True})
+        self.replace()
+        with self.assertRaises(CodexError):
+            self.service.usage()
+        self.assertEqual(1, len(self.children))
+        self.assertFalse(self.children[0].closed)
 
     def replace(self, content=b'other'):
         new = self.exe.with_suffix('.new')
@@ -292,6 +399,17 @@ class RecoveryTests(unittest.TestCase):
 
 
 class HealthTests(RelayHTTPFixture, unittest.TestCase):
+    def test_expired_native_login_does_not_revoke_phone_or_expose_diagnostics(self):
+        self.native.usage = Mock(side_effect=CodexError('private', code='native_auth_required', http_status=409))
+        status, body, _ = self.request('GET', '/v1/usage', token=self.token)
+        self.assertEqual(409, status)
+        self.assertEqual('native_auth_required', body['error']['code'])
+        self.assertIn('重新登录', body['error']['message'])
+        self.assertNotIn('private', str(body))
+        self.native.usage.side_effect = None
+        self.native.usage.return_value = {}
+        self.assertEqual(200, self.request('GET', '/v1/usage', token=self.token)[0])
+
     def test_connected_pipe_is_not_ready_while_image_is_stale(self):
         self.app.stdio_recovery = Mock()
         self.app.stdio_recovery.issue.return_value = 'native_executable_changed'

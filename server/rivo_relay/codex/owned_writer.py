@@ -21,12 +21,15 @@ import time
 import uuid
 import weakref
 
-from .connection import CodexError, NativeConnection, NativeMessageTooLarge
+from .connection import AUTH_READS, CodexError, NativeConnection, NativeMessageTooLarge
+from .native_history_host import verify_runtime
 from .writers import WriterProcesses
+from ..observability import event
 from ..read_budget import read_lock
 
 
 MAX_STDIO_MESSAGE_CHARS = 128 * 1024 * 1024
+AUTH_RETRY_SECONDS = 15
 
 
 def executable_identity(path):
@@ -312,6 +315,7 @@ class StdioMetadata:
         self._closed = False
         self._usage_lock = threading.Lock()
         self._inflight = 0
+        self.auth_retry_after = 0
 
     def _create(self):
         return OwnedWriter(self._descriptor, lambda event: self.on_event(event))
@@ -326,6 +330,7 @@ class StdioMetadata:
         if self._writer.process is not None and not self._writer.status().get('connected'):
             self._writer.close()
             self._writer = self._create()
+            self.auth_retry_after = 0
         return self._writer.start()
 
     def status(self):
@@ -354,6 +359,10 @@ class StdioMetadata:
             self._closed = True
             return True
 
+    def has_no_loaded_threads(self):
+        result = self.request('thread/loaded/list', {'limit': 1}, timeout=2)
+        return result.get('data') == [] and result.get('nextCursor') is None
+
     def respond(self, *args, **kwargs):
         return self._writer.respond(*args, **kwargs)
 
@@ -375,6 +384,7 @@ class SessionWriters:
         self._retired = weakref.WeakKeyDictionary()
         self._closed = False
         self._metadata_start_lock = threading.Lock()
+        self._auth_read_lock = threading.Lock()
         self._reconnect_thread = None
         metadata.on_event = lambda event: self._event(metadata, event)
 
@@ -422,16 +432,19 @@ class SessionWriters:
                 return 'native_host_unverified'
         return None
 
-    def replace_idle_metadata(self, candidate, expected, executable):
+    def replace_idle_metadata(self, candidate, expected, executable, *, auth_reconnect=False):
         """Exchange only the query transports. The caller closes the spare pool."""
         with self._metadata_start_lock, self._lock, candidate._lock:
             old, new = self.metadata, candidate.metadata
+            # Auth reconnects must use the same binary. Upgrade recovery
+            # must still prove that the executable actually changed.
+            same_image = old._writer.image == new._writer.image
             if (self._closed or candidate._closed or old.generation != expected
                     or old.codex_home != new.codex_home or candidate._requests
                     or any(source is old for source, *_ in self._requests.values())
                     or not new.status().get('connected') or new._writer.image is None
                     or candidate.stdio_issue(executable)
-                    or old._writer.image in (None, new._writer.image)):
+                    or old._writer.image is None or same_image != auth_reconnect):
                 return False
             if not old.retire_if_idle():
                 return False
@@ -442,6 +455,51 @@ class SessionWriters:
             new.on_event = lambda event: self._event(new, event)
             self.metadata, candidate.metadata = new, old
             return True
+
+    def _auth_read(self, method, params, timeout):
+        # Serialize only account-dependent reads. Never hold a session lock or
+        # the pool lock while the new process starts or contacts the provider.
+        with read_lock(self._auth_read_lock):
+            self._ensure_metadata()
+            old = self.metadata
+            expected = old.generation
+            try:
+                return old.request(method, params, timeout=timeout)
+            except CodexError as error:
+                if (error.code != 'native_auth_required' or self._closed
+                        or time.monotonic() < old.auth_retry_after):
+                    raise
+                executable = old._descriptor['executable']
+                # Executable upgrades have their own verification and rotation path.
+                if (self.metadata is not old or old.generation != expected
+                        or old._writer.image != executable_identity(executable)):
+                    raise
+
+            # A fresh app-server reads the native credential store itself.
+            # Only publish it after the original read has actually succeeded.
+            candidate = SessionWriters(StdioMetadata(executable, self.codex_home))
+            try:
+                candidate.start()
+                verify_runtime(candidate.native_host_info())
+                result = candidate.metadata.request(method, params, timeout=timeout)
+                if (not self._closed and self.metadata is old and old.generation == expected
+                        and old.has_no_loaded_threads()
+                        and self.replace_idle_metadata(candidate, expected, executable, auth_reconnect=True)):
+                    event('stdio_auth_recovery', outcome='reconnected')
+                else:
+                    # An unrelated read or interaction can still own the old
+                    # transport. Keep it alive and retry adoption on a later read.
+                    event('stdio_auth_recovery', outcome='deferred')
+                    if (method == 'account/read' or self._closed or self.metadata is not old
+                            or old.generation != expected):
+                        raise CodexError('查询连接已变化，请重新核对账户', code='history_changed', http_status=409)
+                return result
+            except Exception:
+                old.auth_retry_after = time.monotonic() + AUTH_RETRY_SECONDS
+                raise
+            finally:
+                # After a swap the spare pool owns only the retired metadata.
+                candidate.close()
 
     def loaded_child_blocker(self):
         # A session process can also own subagents without a separate entry
@@ -592,6 +650,9 @@ class SessionWriters:
         if method == 'thread/turns/list':
             return self._request_history(params, timeout=timeout)
         tid = params.get('threadId') or params.get('conversationId')
+        if (not tid and isinstance(self.metadata, StdioMetadata) and method in AUTH_READS
+                and not params.get('refreshToken')):
+            return self._auth_read(method, params, timeout)
         with self._thread_lock(tid) if tid else nullcontext():
             with self._lock:
                 if self._closed:
@@ -600,22 +661,25 @@ class SessionWriters:
             creating = method in {'thread/start', 'thread/fork', 'thread/resume'} and (writer is None or method != 'thread/resume')
             if creating:
                 writer = self._new_writer()
-            backend = writer or self.metadata
+            backend = writer
             metadata_reads = {'server/diagnostics', 'thread/list', 'thread/read',
-                'thread/goal/get', 'thread/loaded/list', 'project/list', 'project/read', 'model/list', 'account/read', 'account/rateLimits/read',
+                'thread/goal/get', 'thread/loaded/list', 'project/list', 'project/read', *AUTH_READS,
                 'config/read', 'fs/readDirectory', 'fs/readFile', 'fs/getMetadata'}
-            auxiliary = backend is self.metadata and method not in metadata_reads
+            # A concurrent auth reconnect may replace self.metadata. The
+            # routing decision must remain tied to the originally selected role.
+            auxiliary = writer is None and method not in metadata_reads
             if method == 'thread/read' and params.get('includeTurns') is not False:
-                auxiliary = backend is self.metadata
+                auxiliary = writer is None
             # A query connection may inspect persisted metadata, never acquire a
             # writer implicitly. Unknown thread mutations fail rather than leak.
-            if backend is self.metadata and (method.startswith('turn/') or method in {
+            if writer is None and (method.startswith('turn/') or method in {
                     'review/start', 'thread/settings/update', 'thread/goal/set', 'thread/goal/clear', 'thread/unsubscribe'}):
                 raise CodexError('会话没有独立 writer，请先恢复操作', code='writer_unavailable', http_status=409)
             if auxiliary:
                 backend = self._new_writer()
-            elif backend is self.metadata:
+            elif writer is None:
                 self._ensure_metadata()
+                backend = self.metadata
             try:
                 if method == 'thread/fork' and params.get('lastTurnId'):
                     # Unknown fields can be silently ignored by older native versions.

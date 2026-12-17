@@ -20,6 +20,7 @@ from ..read_budget import checkpoint, read_reply
 # A single native image-generation turn can contain many inline images.
 # Keep a finite ceiling while allowing it to reach the media projection layer.
 MAX_NATIVE_MESSAGE_BYTES = 128 * 1024 * 1024
+AUTH_READS = frozenset({'account/rateLimits/read', 'account/read', 'model/list'})
 
 
 class NativeMessageTooLarge(ValueError):
@@ -122,7 +123,7 @@ class NativeConnection:
     def request(self, method, params=None, *, timeout=None, expected_generation=None):
         interruptible = method in {'prediction', 'thread/sample', 'thread/read', 'thread/turns/list',
             'thread/list', 'thread/loaded/list', 'thread/goal/get', 'project/list',
-            'project/read', 'model/list', 'account/read', 'account/rateLimits/read',
+            'project/read', *AUTH_READS,
             'config/read', 'fs/readDirectory', 'fs/readFile', 'fs/getMetadata',
             'server/diagnostics'}
         if interruptible:
@@ -175,11 +176,15 @@ class NativeConnection:
             unsupported = error.get("code") == -32601 or (
                 error.get("code") == -32600 and
                 message.startswith(f"Invalid request: unknown variant `{method}`"))
-            auth_failed = any(marker in message.lower() for marker in (
+            detail = message.lower()
+            auth_failed = any(marker in detail for marker in (
                 "token_revoked", "invalidated oauth token", "access token could not be refreshed",
-                "refresh_token_reused", "refresh_token_expired"))
+                "refresh_token_reused", "refresh_token_expired", "refresh_token_revoked"))
+            if not auth_failed and method in AUTH_READS:
+                auth_failed = error.get("code") == 401 or any(marker in detail for marker in (
+                    "401 unauthorized", "token_expired", "expired oauth token", "invalid_token"))
             if auth_failed:
-                message = "Codex 登录已失效，请在后台重新授权；若已授权仍报错，需在任务空闲时重启独立后台。手机配对无需重置。"
+                message = "Codex 登录已失效，请在节点上重新登录后刷新，无需重新配对手机。"
             missing = "thread not found" in message.lower() or "thread does not exist" in message.lower()
             request_sent = error.get('requestSent', getattr(self, '_error_request_sent', False))
             raise CodexError(message, code="native_auth_required" if auth_failed else "native_method_unsupported" if unsupported else "native_rejected",
