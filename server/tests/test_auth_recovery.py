@@ -11,6 +11,28 @@ spec.loader.exec_module(reauthorize)
 
 
 class AuthRecoveryTests(unittest.TestCase):
+    def test_only_auth_errors_trigger_recovery_for_quota_reads(self):
+        connection = NativeConnection()
+        self.addCleanup(connection.close)
+        class Socket:
+            def send(self, raw):
+                request = json.loads(raw)
+                connection._pending[request['id']].put({'error': {'code': -32000, 'message': message}})
+            def close(self): pass
+        connection._socket = Socket()
+        for method, message, expected in [
+            ('account/rateLimits/read', '401 Unauthorized', 'native_auth_required'),
+            ('account/rateLimits/read', 'Encountered invalidated oauth token for user', 'native_auth_required'),
+            ('account/read', 'refresh_token_revoked', 'native_auth_required'),
+            ('model/list', 'token_expired', 'native_auth_required'),
+            ('account/rateLimits/read', '429 Too Many Requests', 'native_rejected'),
+            ('thread/read', '401 Unauthorized', 'native_rejected'),
+        ]:
+            with self.subTest(message=message, method=method), self.assertRaises(CodexError) as failure:
+                connection.request(method, {})
+            self.assertEqual(expected, failure.exception.code)
+            self.assertEqual(409, failure.exception.http_status)
+
     def test_revoked_auth_is_distinct_from_phone_pairing_and_never_replayed(self):
         connection = NativeConnection()
         sent = []

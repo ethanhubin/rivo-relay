@@ -84,6 +84,8 @@ client/android/app/src/main/java/dev/rivo/relay/
 
 `SessionWriters` 包装选定的既有 daemon 连接。公共连接只承担允许列表中的元数据、目录、模型、账户、配置和文件查询；`thread/read` 只有 `includeTurns=false` 才可直接走公共连接。它不执行 `thread/start/resume/fork`，也不隐式执行 turn、review、设置或 goal 写操作。
 
+在 `stdio` 模式下，额度、账户或模型查询明确返回登录失效时，Relay 会使用相同的 Codex 可执行文件和 `CODEX_HOME` 启动独立查询进程，由 Codex 读取当前登录并重试一次。新进程通过身份核验和原查询后，只有确认旧查询进程没有加载会话、待处理交互或在途请求，才会切换连接。运行中的会话和审批仍使用原 writer，写操作（包括额度重置）不会重放。重连失败后等待 15 秒才允许后续查询再次触发重连。若本机登录也已失效，需要在节点上重新登录，无需重新配对手机。
+
 创建、fork 或首次 resume 使用新的 `OwnedWriter`，启动已核实的 Codex 可执行文件 `app-server --stdio`，使用相同 `CODEX_HOME`，并建立独立进程组。启动依据实际本机 socket/进程身份；转发 socket 或探测到远端 home 不足以授权在 Relay 本机创建 writer。thread ID 与返回身份不符、连接已换代或创建结果不确定时，关闭未能登记的子进程，禁止留下无人管理的 writer。
 
 一个由 App 执行的会话固定使用自己的 writer。发送、排队派发、审批响应、重连后的核对和恢复不能借用另一个会话的 writer。审批 key 包含实际 writer generation 和原生 request ID；释放、断连、turn 结束或原生请求已解决后，旧审批不能再次回答。公共连接重连不会把仍存活的会话 writer 一并判死。原生权限、提问和支持的 MCP 表单由手机展示；需要 Desktop 注册签名凭据的 userVerification 仍留在 Desktop 完成。
