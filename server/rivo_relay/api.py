@@ -410,7 +410,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._restart(update_body)
                 if path[-1] == 'update-activate':
                     with self.app.update_gate.lock:
-                        if self.app.update_gate.reason == 'maintenance':
+                        if self.app.update_gate.reason in ('maintenance', 'stopping'):
                             raise ApiError(409, 'node_updating', '节点正在更新')
                         self.app.update_gate.until = 0
                         self.app.update_gate.lease = None
@@ -439,6 +439,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError(403, 'forbidden', 'Local monitor required')
                 from .gateway.update_status import public_status
                 from .update_gate import NATIVE_UPDATE_BLOCKERS
+                from .update_diagnostics import monitor_auth
                 update = public_status(self.app.config.workspace)
                 # Older supervisor installations map unfamiliar reasons to node_busy.
                 if (update.get('phase') == 'waiting_idle' and update.get('reason') == 'node_busy'
@@ -446,8 +447,16 @@ class Handler(BaseHTTPRequestHandler):
                     reason = self.app.update_gate.reason
                     if reason in NATIVE_UPDATE_BLOCKERS:
                         update['reason'] = reason
+                # Only the managed connector may carry session IDs to the admin monitor.
+                token = os.environ.get('RIVO_UPDATE_TOKEN')
+                check = self.app.update_gate.last_block
+                diagnostics = {}
+                if (check and token and os.environ.get('RIVO_MANAGED_NODE') == '1'
+                        and secrets.compare_digest(self.headers.get('Authorization', ''), monitor_auth(token))
+                        and 0 <= time.time() - check['checkedAt'] <= 180):
+                    diagnostics['lastBlock'] = check
                 authorized = {c['connection_id'] for c in self.app.pairing.list_connections()}
-                self.send_json(200, {'kind': 'relay', 'nodeId': self.app.config.node_id,
+                self.send_json(200, {'kind': 'relay', 'nodeId': self.app.config.node_id, **diagnostics,
                     **({'restartInstance': self.app.restart_instance}
                        if os.environ.get('RIVO_MANAGED_NODE') == '1' and os.environ.get('RIVO_UPDATE_TOKEN') else {}),
                     'name': self.app.node_name.get(),

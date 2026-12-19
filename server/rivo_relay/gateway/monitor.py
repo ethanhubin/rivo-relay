@@ -4,6 +4,8 @@ import re
 import time
 from aiohttp import web
 
+from ..update_diagnostics import clean_check
+
 
 def clean_report(value):
     if not isinstance(value, dict) or value.get('kind') not in ('relay', 'service'):
@@ -26,6 +28,9 @@ def clean_report(value):
     if isinstance(apps, dict) and all(type(apps.get(k)) is int and 0 <= apps[k] <= 1000000
                                     for k in ('activePairings', 'inFlightRequests', 'activityWindowSeconds')):
         result['apps'] = {k: apps[k] for k in ('activePairings', 'inFlightRequests', 'activityWindowSeconds')}
+    check = clean_check(value.get('lastBlock'))
+    if check and value['kind'] == 'relay':
+        result['lastBlock'] = check
     update = value.get('update')
     if isinstance(update, dict):
         result['update'] = {k: v for k, v in update.items()
@@ -45,6 +50,8 @@ def snapshot(gateway):
         online = ws is not None and not ws.closed
         report, at = gateway.reports.get(slot, ({}, None))
         fresh = online and at is not None and 0 <= now - at < 45
+        if 'lastBlock' in report and (not fresh or not 0 <= now - report['lastBlock']['checkedAt'] <= 180):
+            report = {k: v for k, v in report.items() if k != 'lastBlock'}
         rows.append({'slot': slot, 'online': online, 'reportedAt': at, 'telemetryFresh': fresh,
                      'dataConnections': len(gateway.active.get(slot, ())),
                      'report': report, 'apps': report.get('apps') if fresh else None})

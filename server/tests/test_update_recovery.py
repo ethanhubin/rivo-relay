@@ -191,7 +191,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
 class LeaseTests(unittest.TestCase):
     def app(self):
         from contextlib import nullcontext
-        db = Mock(); db.execute.return_value.fetchone.return_value = None
+        db = Mock(); db.execute.return_value.fetchall.return_value = []
         return SimpleNamespace(queue=SimpleNamespace(_tick_lock=threading.Lock()),
             db=SimpleNamespace(read=lambda: nullcontext(db)),codex=SimpleNamespace(update_blocker=lambda: None))
 
@@ -237,7 +237,7 @@ class LeaseTests(unittest.TestCase):
 
     def test_unknown_submission_remains_blocking_with_reason(self):
         app=self.app(); db=app.db.read().__enter__()
-        db.execute.return_value.fetchone.side_effect=[None,(1,)]
+        db.execute.return_value.fetchall.side_effect=[[], [('thread.send', '"t"', 'unknown')]]
         gate=UpdateGate(); self.assertFalse(gate.acquire(app))
         self.assertEqual(gate.reason,'submission_pending_or_unknown')
 

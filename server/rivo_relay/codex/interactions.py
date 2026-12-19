@@ -144,6 +144,13 @@ class Interactions:
             self._sync_generation()
             self._drop(lambda r: self._thread(r['params']) == thread_id)
 
+    def pending_sessions(self):
+        """Include unscoped requests and answers still being dispatched."""
+        with self._lock:
+            self._sync_generation()
+            requests = [*self._pending.values(), *(c['request'] for c in self._claims.values())]
+            return {self._thread(request['params']) for request in requests}
+
     def list(self, thread_id):
         with self._lock:
             self._sync_generation()

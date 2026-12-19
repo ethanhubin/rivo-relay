@@ -234,30 +234,60 @@ class CodexService(SessionHandoffMixin):
         return self.update_blocker() is None
 
     def update_blocker(self, *, recovery_journal=None):
-        # Metadata only: never resume a writer or repair history to authorize a stop.
+        # Passive reads only. Never resume a writer or repair history to authorize a stop.
         from ..read_budget import ReadStopped, read_budget, read_lock
+        from ..update_diagnostics import session_blocks
         try:
             with read_budget(seconds=4):
                 if not self.status().get('connected'):
                     return 'native_state_unknown'
+                generation = getattr(self.connection, 'generation', None)
                 with read_lock(self._lock):
+                    epoch = getattr(self, '_control_epoch', 0)
                     live = {tid for tid, _ in self._live}
                     threads = set(self._joined) | set(self._active) | live | self._unmaterialized
                     unmaterialized = set(self._unmaterialized)
                     empty = unmaterialized.intersection(self._created) - self._active.keys() - live
-                threads.update(getattr(self.connection, 'update_threads', lambda: [])())
-                if not threads:
-                    return None
-                # Each worker inherits the same deadline. Independent sessions can
-                # inspect their own writer without serial round trips across writers.
+                writers = getattr(self.connection, 'update_threads', set)
+                owned = set(writers())
+                threads.update(owned)
+                pending = getattr(self.interactions, 'pending_sessions', set)
+                waiting = pending()
+                # Every worker inherits the same deadline. Keep all reasons, not only
+                # the most urgent one used by older supervisors.
                 with ThreadPoolExecutor(max_workers=8) as executor:
-                    checks = [executor.submit(copy_context().run, self._thread_update_blocker,
-                                              tid, tid in empty, tid in unmaterialized, recovery_journal)
-                              for tid in threads]
-                    blockers = {check.result() for check in checks}
-                for reason in ('native_waiting_user', 'native_running', 'native_check_timeout', 'native_state_unknown'):
-                    if reason in blockers:
-                        return reason
+                    checks = {tid: executor.submit(copy_context().run, self._thread_update_blocker,
+                              tid, tid in empty, tid in unmaterialized, recovery_journal)
+                              for tid in sorted(threads - waiting)}
+                    blocked = [(tid, reason) for tid, check in checks.items() if (reason := check.result())]
+                waiting.update(pending())
+                details = session_blocks.get()
+                if details is not None:
+                    details.extend((tid, 'waiting_user') for tid in sorted(filter(None, waiting)))
+                if blocked or waiting:
+                    if details is not None:
+                        details.extend(blocked)
+                    reasons = {reason for _, reason in blocked}
+                    if waiting or 'waiting_user' in reasons:
+                        return 'native_waiting_user'
+                    if reasons.intersection({'running_turn', 'active_goal'}):
+                        return 'native_running'
+                    if 'native_check_timeout' in reasons:
+                        return 'native_check_timeout'
+                    return 'native_state_unknown'
+                if not self.status().get('connected') or generation != getattr(self.connection, 'generation', None):
+                    return 'native_state_unknown'
+                changed = owned.symmetric_difference(writers())
+                with read_lock(self._lock):
+                    changed.update(self._active)
+                    if epoch != getattr(self, '_control_epoch', 0):
+                        changed.update(tid for tid, revision in self._session_epochs.items() if revision > epoch)
+                        if not changed:
+                            return 'native_state_unknown'
+                if changed:
+                    if details is not None:
+                        details.extend((tid, 'state_changed') for tid in sorted(changed))
+                    return 'native_state_unknown'
         except (ReadStopped, TimeoutError):
             return 'native_check_timeout'
         except Exception:
@@ -265,13 +295,19 @@ class CodexService(SessionHandoffMixin):
         return None
 
     def _thread_update_blocker(self, thread_id, empty, unmaterialized, recovery_journal=None):
-        from ..read_budget import ReadStopped
+        from ..read_budget import ReadStopped, read_lock
+        failure = 'thread_read_failed'
         try:
             if self.interactions.list(thread_id):
-                return 'native_waiting_user'
+                return 'waiting_user'
+            with read_lock(self._lock):
+                if thread_id in self._active:
+                    return 'running_turn'
             try:
                 thread = self.connection.request('thread/read',
                     {'threadId': thread_id, 'includeTurns': False}, timeout=2)['thread']
+                if not isinstance(thread, dict) or thread.get('id', thread_id) != thread_id:
+                    return failure
             except CodexError as error:
                 if not (empty and awaiting_rollout(error)):
                     raise
@@ -279,40 +315,93 @@ class CodexService(SessionHandoffMixin):
                 thread = None
             if thread is not None:
                 if thread_waiting(thread):
-                    return 'native_waiting_user'
-                status = thread_status(thread)
-                if status == 'running':
-                    return 'native_running'
+                    return 'waiting_user'
+                if thread_status(thread) == 'running':
+                    return 'running_turn'
                 if unmaterialized and not empty:
                     ownership = self.observations_for(thread_id).get(('ownership', ''), {})
                     if ownership.get('released') and ownership.get('releaseState') in (None, 'pending', 'failed'):
-                        return 'native_state_unknown'
-                if status != 'idle':
-                    native_status = thread.get('status')
-                    if isinstance(native_status, dict):
-                        native_status = native_status.get('type')
-                    if native_status != 'notLoaded':
-                        return 'native_state_unknown'
-                    # The old image can no longer attest a local journal after
-                    # replacement. Only a verified candidate may inspect it.
+                        return 'ownership_unknown'
+                status = thread.get('status')
+                if isinstance(status, dict):
+                    if status.get('activeFlags'):
+                        return 'status_unknown'
+                    status = status.get('type')
+                if status == 'notLoaded':
+                    # Only a verified candidate may inspect the journal after image replacement.
+                    failure = 'journal_unverified'
                     if recovery_journal is not None:
-                        status = recovery_journal.execution_states([thread_id]).get(thread_id)
+                        state = recovery_journal.execution_states([thread_id]).get(thread_id)
                     else:
-                        status = self._external_execution([{'id': thread_id, 'status': native_status}]).get(thread_id)
-                    return {'idle': None, 'running': 'native_running'}.get(status, 'native_state_unknown')
+                        state = self._external_execution([{'id': thread_id, 'status': status}]).get(thread_id)
+                    return {'idle': None, 'running': 'running_turn'}.get(state, failure)
+                if status == 'systemError':
+                    if thread.get('id') != thread_id:
+                        return 'thread_read_failed'
+                    failure = 'history_unavailable'
+                    conflict = self._verify_error_turn(thread_id)
+                    if conflict:
+                        return conflict
+                    failure = 'goal_unverified'
+                    # Require positive evidence of goal state, including an explicit null.
+                    goal = self.connection.request('thread/goal/get', {'threadId': thread_id}, timeout=2)['goal']
+                    if goal is not None:
+                        if goal.get('threadId', thread_id) != thread_id:
+                            return failure
+                        if goal.get('status') == 'active':
+                            return 'active_goal'
+                        if goal.get('status') != 'complete':
+                            return failure
+                    failure = 'state_changed'
+                    if self.interactions.list(thread_id):
+                        return 'waiting_user'
+                    latest = self.connection.request('thread/read',
+                        {'threadId': thread_id, 'includeTurns': False}, timeout=2)['thread']
+                    if latest.get('id') != thread_id or latest.get('status') != thread.get('status'):
+                        return failure
+                    return None
+                if status != 'idle':
+                    return 'status_unknown'
+            failure = 'goal_unverified'
             try:
-                goal = self.read_goal(thread_id).get('goal')
+                goal = self.read_goal(thread_id)['goal']
             except CodexError as error:
                 if thread is None and awaiting_rollout(error):
                     return None
                 raise
-            return 'native_running' if (goal or {}).get('status') == 'active' else None
+            return 'active_goal' if (goal or {}).get('status') == 'active' else None
         except (ReadStopped, TimeoutError):
             return 'native_check_timeout'
         except CodexError as error:
-            return 'native_check_timeout' if error.code == 'native_timeout' else 'native_state_unknown'
+            return 'native_check_timeout' if error.code == 'native_timeout' else failure
         except Exception:
-            return 'native_state_unknown'
+            return failure
+
+    def _verify_error_turn(self, thread_id):
+        from ..read_budget import read_lock
+        # systemError can persist after a failed turn. Check the latest persisted
+        # outcome against live notifications without loading items or changing ownership.
+        page = self.connection.request('thread/turns/list', {
+            'threadId': thread_id, 'limit': 1, 'sortDirection': 'desc', 'itemsView': 'notLoaded',
+        }, timeout=2)
+        turns = page.get('data')
+        if (page.get('threadId', thread_id) != thread_id or not isinstance(turns, list)
+                or len(turns) != 1 or not isinstance(turns[0], dict)):
+            return 'turn_unverified'
+        turn = turns[0]
+        if turn.get('status') == 'inProgress':
+            return 'running_turn'
+        if (not isinstance(turn.get('id'), str) or not turn['id'].strip()
+                or turn.get('status') not in TERMINAL or turn.get('threadId', thread_id) != thread_id):
+            return 'turn_unverified'
+        with read_lock(self._lock):
+            if thread_id in self._active:
+                return 'running_turn'
+            live = [(tid, value.get('status')) for (sid, tid), value in self._live.items() if sid == thread_id]
+            if (any(status not in TERMINAL for _, status in live)
+                    or live and live[-1] != (turn['id'], turn['status'])):
+                return 'live_turn_conflict'
+        return None
 
     def status(self):
         return self.connection.status()

@@ -257,7 +257,7 @@ class GateTests(unittest.TestCase):
     def test_admission_lease_and_busy_native(self):
         import threading
         from contextlib import nullcontext
-        db = Mock(); db.execute.return_value.fetchone.return_value = None
+        db = Mock(); db.execute.return_value.fetchall.return_value = []
         app = SimpleNamespace(queue=SimpleNamespace(_tick_lock=threading.Lock()),
                               db=SimpleNamespace(read=lambda: nullcontext(db)),
                               codex=SimpleNamespace(update_blocker=lambda: None))

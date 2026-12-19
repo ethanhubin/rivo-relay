@@ -179,6 +179,27 @@ class RestartIntegrationTests(ManagedRelay, GatewayFixture, unittest.IsolatedAsy
         self.native.update_blocker.assert_called_once()
         self.assertFalse(self.gateway.restarts)
 
+    async def test_blockers_cli_is_passive_and_uses_only_monitor_token(self):
+        await self.disconnect_target()
+        with self.app.db.transaction() as db:
+            db.execute("""INSERT INTO queued_tasks(id,connection_id,thread_id,payload_json,status,position,created_at)
+                       SELECT 'q',id,'held-thread','{"text":"private-message"}','running',1,1 FROM connections""")
+        self.assertFalse(self.app.update_gate.acquire(self.app))
+        await self.connect_target()
+        script = Path(__file__).resolve().parents[2] / 'scripts/fleet-status.py'
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, str(script), '--url', self.base, '--token-file', str(self.directory / 'monitor-token'),
+            '--ca-file', str(self.directory / 'server.pem'), '--blockers', self.slot,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        stdout, stderr = await asyncio.wait_for(process.communicate(), 8)
+        self.assertEqual(0, process.returncode, stderr.decode())
+        self.assertIn('held-thread', stdout.decode())
+        self.assertIn('queue_running', stdout.decode())
+        self.assertNotIn('private-message', stdout.decode())
+        self.assertFalse(self.gateway.restarts)
+        self.native.update_blocker.assert_not_called()
+        self.assertTrue(self.thread.is_alive())
+
     async def test_cli_waits_for_new_healthy_instance_and_old_command_cannot_replay(self):
         script = Path(__file__).resolve().parents[2] / 'scripts/fleet-status.py'
         other = self.gateway.nodes[self.key['slot']]
