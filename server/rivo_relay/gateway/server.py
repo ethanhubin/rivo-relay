@@ -9,6 +9,7 @@ from pathlib import Path
 import secrets
 import time
 
+from . import restart
 from ..observability import event, request_id, route_kind
 
 from aiohttp import WSMsgType, web
@@ -41,6 +42,7 @@ class Gateway:
         self.keys_file = keys_file
         self.nodes = {}
         self.reports = {}
+        self.restarts = {}
         self.registering = set()
         self.claimed = set()
         self.pending = {}
@@ -70,12 +72,15 @@ class Gateway:
                 if message.type == WSMsgType.TEXT:
                     from .monitor import clean_report
                     try:
-                        report = clean_report(json.loads(message.data))
+                        payload = json.loads(message.data)
+                        restart.acknowledge(self, slot, ws, payload)
+                        report = clean_report(payload)
                     except (ValueError, TypeError):
                         report = None
                     if report is not None:
                         self.reports[slot] = (report, time.time())
         finally:
+            restart.acknowledge(self, slot, ws, None)
             event('gateway_node_disconnected', node=slot)
             self.registering.discard(slot)
             if self.nodes.get(slot) is ws:
@@ -245,6 +250,7 @@ class Gateway:
         from .monitor import handle
         app['fleet_gateway'] = self
         app.router.add_get('/admin/monitor', handle)
+        app.router.add_post('/admin/restart/{slot:[0-9a-f]{32}}', restart.handle)
         from .update_store import routes
         routes(app, self.keys_file.parent)
         from .speech import routes as speech_routes
