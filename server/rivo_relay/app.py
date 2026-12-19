@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import secrets
 
 from collections.abc import Callable
 import threading
@@ -39,6 +40,7 @@ class RelayApp:
         self.config = config
         from .update_gate import UpdateGate
         self.update_gate = UpdateGate()
+        self.restart_instance = secrets.token_hex(16)
         self.stdio_recovery = None
         from .presence import Presence
         self.presence = Presence()

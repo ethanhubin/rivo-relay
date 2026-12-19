@@ -60,6 +60,16 @@ class UpdateGate:
     def acquire(self, app):
         return self._reserve(app, lambda: app.codex.update_blocker(), maintenance=False)
 
+    def reserve_restart(self, app, check_target):
+        # Never borrow a supervisor lease. Keep admission frozen through shutdown.
+        def blocker():
+            reason = app.codex.update_blocker()
+            if reason is not None:
+                return reason if reason in NATIVE_UPDATE_BLOCKERS else 'native_state_unknown'
+            return check_target()
+
+        return self._reserve(app, blocker, maintenance=True)
+
     def maintenance_blocker(self, app):
         # Preflight only. Never take over an update trial or an issued lease.
         with self.lock:

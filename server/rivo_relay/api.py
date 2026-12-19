@@ -334,7 +334,7 @@ class Handler(BaseHTTPRequestHandler):
         self._request_started = started
         outcome = "handler_returned"
         path = urlsplit(self.path).path
-        gated = path not in ('/health', '/internal/monitor', '/internal/update-lease', '/internal/update-stop', '/internal/update-activate', '/v1/events')
+        gated = path not in ('/health', '/internal/monitor', '/internal/restart', '/internal/update-lease', '/internal/update-stop', '/internal/update-activate', '/v1/events')
         if gated and not self.app.update_gate.enter():
             self.close_connection = True
             self.send_json(503, {'error': {'code': 'node_updating', 'message': '节点正在更新，请稍后重试'}})
@@ -361,6 +361,36 @@ class Handler(BaseHTTPRequestHandler):
                   error_code=self._error_code, read_stop_reason=self._read_stop_reason,
                   duration_ms=round((time.monotonic() - started) * 1000, 2))
 
+    def _restart(self, body):
+        import threading
+        from .gateway.restart import RESULTS, managed_idle, valid_deadline
+        from .gateway.update_status import public_status
+
+        def check_target():
+            if (os.environ.get('RIVO_MANAGED_NODE') != '1'
+                    or body.get('instance') != self.app.restart_instance
+                    or body.get('nodeId') != self.app.config.node_id
+                    or not valid_deadline(body.get('expires'))):
+                return 'stale_command'
+            update = public_status(self.app.config.workspace)
+            if not managed_idle(update, int(os.environ.get('RIVO_RELEASE_CODE', '0'))):
+                return 'update_in_progress'
+            return None
+
+        gate = self.app.update_gate
+        reason = check_target()
+        if not reason:
+            ready = gate.reserve_restart(self.app, check_target)
+            if ready:
+                # Even a lost acknowledgement must not leave the admission gate frozen.
+                try:
+                    self.send_json(202, {'result': 'accepted'})
+                finally:
+                    threading.Thread(target=self.server.shutdown, daemon=True).start()
+                return
+            reason = gate.reason if gate.reason in RESULTS else 'node_busy'
+        self.send_json(409, {'result': reason})
+
     def _handle_api(self):
         try:
             url = urlsplit(self.path)
@@ -370,12 +400,14 @@ class Handler(BaseHTTPRequestHandler):
             query = parse_qs(url.query)
             if any("/" in part or "\x00" in part for part in path):
                 raise ApiError(400, "invalid_request", "Invalid path")
-            if self.command == 'POST' and path in (['internal', 'update-lease'], ['internal', 'update-stop'], ['internal', 'update-activate']):
+            if self.command == 'POST' and path in (['internal', 'restart'], ['internal', 'update-lease'], ['internal', 'update-stop'], ['internal', 'update-activate']):
                 expected = os.environ.get('RIVO_UPDATE_TOKEN', '')
                 if (self.client_address[0] not in ('127.0.0.1', '::1') or not expected
                         or not secrets.compare_digest(self.headers.get('Authorization', ''), 'Bearer ' + expected)):
                     raise ApiError(403, 'forbidden', 'Local update agent required')
                 update_body = self.read_body(limit=4096)
+                if path[-1] == 'restart':
+                    return self._restart(update_body)
                 if path[-1] == 'update-activate':
                     with self.app.update_gate.lock:
                         if self.app.update_gate.reason == 'maintenance':
@@ -416,6 +448,8 @@ class Handler(BaseHTTPRequestHandler):
                         update['reason'] = reason
                 authorized = {c['connection_id'] for c in self.app.pairing.list_connections()}
                 self.send_json(200, {'kind': 'relay', 'nodeId': self.app.config.node_id,
+                    **({'restartInstance': self.app.restart_instance}
+                       if os.environ.get('RIVO_MANAGED_NODE') == '1' and os.environ.get('RIVO_UPDATE_TOKEN') else {}),
                     'name': self.app.node_name.get(),
                     'releaseCode': int(os.environ.get('RIVO_RELEASE_CODE', '0')),
                     **self.app.native_health(),

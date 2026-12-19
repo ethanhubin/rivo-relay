@@ -153,7 +153,12 @@ class Connector:
                         try:
                             async for message in ws:
                                 if message.type == WSMsgType.TEXT:
-                                    ticket = json.loads(message.data).get('ticket')
+                                    payload = json.loads(message.data)
+                                    if 'restart' in payload:
+                                        from .restart import dispatch
+                                        await dispatch(self.local, ws, payload)
+                                        continue
+                                    ticket = payload.get('ticket')
                                     if isinstance(ticket, str) and len(ticket) <= 128 and len(self.tasks) < 48:
                                         task = asyncio.create_task(self.transfer(session, ticket, local_session))
                                         self.tasks.add(task)

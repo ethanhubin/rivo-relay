@@ -1,5 +1,6 @@
 """Allowlisted fleet telemetry. Credentials and client identifiers never leave nodes."""
 import hmac
+import re
 import time
 from aiohttp import web
 
@@ -11,6 +12,9 @@ def clean_report(value):
     for key in ('nodeId', 'name'):
         if isinstance(value.get(key), str):
             result[key] = ''.join(c for c in value[key][:128] if c.isprintable())
+    instance = value.get('restartInstance')
+    if isinstance(instance, str) and re.fullmatch('[0-9a-f]{32}', instance):
+        result['restartInstance'] = instance
     if type(value.get('releaseCode')) is int and value['releaseCode'] >= 0:
         result['releaseCode'] = value['releaseCode']
     if type(value.get('nativeConnected')) is bool:
