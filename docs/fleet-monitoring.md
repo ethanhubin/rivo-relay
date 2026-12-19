@@ -28,6 +28,27 @@ ssh -o IdentitiesOnly=yes -i /Users/ethan/Documents/QiGuangBot.pem root@134.175.
 
 监控令牌只允许查询。重启需要单独的管理员凭据。
 
+## 查询阻塞会话
+
+先运行 `python3 scripts/fleet-status.py`，把需要排查的完整槽位 ID 赋给 `SLOT`。以下命令使用只读监控令牌，直接查询网关内存中的最近一次阻塞报告。查询不会在节点上发起新的停服检查、接管会话或中断任务。
+
+```sh
+python3 scripts/fleet-status.py --blockers "$SLOT"
+python3 scripts/fleet-status.py --blockers "$SLOT" --json
+```
+
+`lastBlock` 含检查时间、总体原因和最多 8 条会话 ID 与原因。超过上限或有不可展示的 ID 时标记 `truncated`。不包含会话标题、消息、项目路径、审批内容、原始异常或令牌。节点约每 15 秒上报，报告过期、节点离线或检查距今超过 180 秒时不展示明细。检查通过后清空记录，以下一次上报为准。
+
+| 诊断 | 含义与处理 |
+|---|---|
+| `running_turn`、`active_goal`、`waiting_user` | 等待任务或持续目标结束，或由用户处理待办审批和问题。 |
+| `history_unavailable`、`turn_unverified`、`live_turn_conflict` | 出错会话的最新轮次无法读取、没有结束证据或与实时记录不符。核对该会话，保留原进程。 |
+| `goal_unverified`、`journal_unverified`、`thread_read_failed` | 无法确认目标状态、未加载会话的执行记录或会话元数据。检查节点上的原生连接。 |
+| `queue_*`、`submission_*` | 仍有排队任务或未确认的提交，按原任务核对结果，不自动重发。 |
+| `state_changed`、`native_check_timeout` | 检查期间状态变化或超过时限，等待下一次检查。 |
+
+节点级阻塞可能没有可定位的会话 ID。旧节点和旧网关不能补报明细，缺少明细不代表空闲。需同时更新网关、CLI 和托管节点。若原版本已卡在空闲检查，新包在切换前不能改变旧进程的判断。
+
 ## 重启指定节点的 Rivo 服务
 
 首次启用时先部署支持重启的网关与 CLI，在 VPS 当前服务快照目录执行以下命令。沿用已有的监控令牌。新令牌文件权限为 0600，已存在时拒绝覆盖，不要把令牌内容复制到终端或日志。

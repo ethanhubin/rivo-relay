@@ -1,8 +1,11 @@
 """Short, explicit update leases. Busy/uncertain work is never discarded."""
+import json
 import os
 import secrets
 import threading
 import time
+
+from .update_diagnostics import MAX_SESSIONS, report, session_blocks
 
 
 NATIVE_UPDATE_BLOCKERS = frozenset({
@@ -17,6 +20,8 @@ class UpdateGate:
         self.until = float('inf') if os.environ.get('RIVO_UPDATE_TRIAL') == '1' else 0.0
         self.lease = None
         self.reason = 'not_checked'
+        self.last_block = None
+        self._lease_app = None
 
     def enter(self):
         with self.lock:
@@ -29,7 +34,7 @@ class UpdateGate:
         with self.lock:
             self.requests -= 1
 
-    def _local_idle(self, app):
+    def _local_idle(self, app, details=None):
         self.reason = 'active_requests'
         if self.requests:
             return False
@@ -46,10 +51,27 @@ class UpdateGate:
                     return False
             with app.db.read() as db:
                 self.reason = 'queue_pending_or_unknown'
-                if db.execute("SELECT 1 FROM queued_tasks WHERE status IN ('waiting','dispatching','running','unknown') LIMIT 1").fetchone():
+                queued = db.execute("""SELECT DISTINCT thread_id, status FROM queued_tasks
+                    WHERE status IN ('waiting','dispatching','running','unknown') LIMIT ?""",
+                    (MAX_SESSIONS + 1,)).fetchall()
+                if queued:
+                    if details is not None:
+                        details.extend((tid, 'queue_' + status) for tid, status in queued)
                     return False
                 self.reason = 'submission_pending_or_unknown'
-                if db.execute("SELECT 1 FROM submissions WHERE status IN ('pending','unknown') LIMIT 1").fetchone():
+                pending = db.execute("""SELECT operation, target_json, status FROM submissions
+                    WHERE status IN ('pending','unknown') LIMIT ?""", (MAX_SESSIONS + 1,)).fetchall()
+                if pending:
+                    if details is not None:
+                        for op, raw, status in pending:
+                            # Project IDs, account scopes and arbitrary submission payloads stay local.
+                            if op.startswith('thread.') and op != 'thread.create':
+                                try:
+                                    tid = json.loads(raw)
+                                except ValueError:
+                                    continue
+                                if isinstance(tid, str):
+                                    details.append((tid, 'submission_' + status))
                     return False
             return True
         finally:
@@ -92,26 +114,43 @@ class UpdateGate:
                 self.until = 0
                 self.reason = 'not_checked'
 
-    def _reserve(self, app, blocker, *, maintenance):
+    def _reserve(self, app, blocker, *, maintenance, stop_lease=None):
+        details = []
         if not self.lock.acquire(blocking=False):
             return False
         try:
-            if self.until > time.monotonic():
+            now = time.monotonic()
+            deadline = now + 5
+            if stop_lease is not None:
+                if self.reason != 'ready' or stop_lease != self.lease:
+                    return False
+                if self.until <= now:
+                    self.reason = 'lease_expired'
+                    self.lease = None
+                    return False
+                deadline = min(deadline, self.until)
+                self.until = 0
+                self.lease = None
+            elif self.until > now:
                 return not maintenance and self.reason == 'ready'
-            if not self._local_idle(app):
+            if not self._local_idle(app, details):
+                self.last_block = report(self.reason, details)
                 return False
             reservation = secrets.token_hex(16)
             self.lease = reservation
-            deadline = self.until = time.monotonic() + 5
+            self.until = deadline
             self.reason = 'native_checking'
         finally:
             self.lock.release()
         # Never hold admission/queue locks during native RPC. An overrun opens
         # admission automatically and cannot later authorize a delayed shutdown.
+        token = session_blocks.set(details)
         try:
             reason = blocker()
         except Exception:
             reason = 'native_state_unknown'
+        finally:
+            session_blocks.reset(token)
         with self.lock:
             if self.lease != reservation or self.until != deadline:
                 return False
@@ -122,29 +161,31 @@ class UpdateGate:
                 if reason is not None:
                     self.reason = reason
                     return False
-                if not self._local_idle(app):
+                if not self._local_idle(app, details):
                     return False
+                if time.monotonic() >= deadline:
+                    self.reason = 'native_check_timeout'
+                    return False
+                self.last_block = None
                 if maintenance:
                     self.lease = None
                     self.until = float('inf')
-                    self.reason = 'maintenance'
+                    self.reason = 'stopping' if stop_lease is not None else 'maintenance'
                     return True
+                self._lease_app = app
                 self.until = time.monotonic() + 10
                 self.reason = 'ready'
                 return True
             finally:
-                if self.reason not in ('ready', 'maintenance'):
+                if self.reason not in ('ready', 'maintenance', 'stopping'):
+                    self.last_block = report(self.reason, details)
                     self.until = 0
                     self.lease = None
 
     def consume(self, lease):
-        with self.lock:
-            if self.reason == 'maintenance':
-                return False
-            if not lease or lease != self.lease or self.until <= time.monotonic() or self.requests:
-                self.reason = 'lease_expired'
-                return False
-            self.lease = None
-            self.until = float('inf')
-            self.reason = 'stopping'
-            return True
+        # Native work may have started after the supervisor obtained a permit.
+        # Exchange the live permit for a fresh check without reopening admission.
+        app = self._lease_app
+        if not lease or app is None:
+            return False
+        return self._reserve(app, app.codex.update_blocker, maintenance=True, stop_lease=lease)

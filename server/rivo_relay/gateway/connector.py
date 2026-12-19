@@ -3,12 +3,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 
 import aiohttp
 from aiohttp import WSMsgType
 from yarl import URL
 
 from ..observability import event, request_id
+from ..update_diagnostics import monitor_auth
 
 from .server import CHUNK, headers
 
@@ -107,11 +109,13 @@ class Connector:
             event('gateway_transfer_failed', error=type(error).__name__, stage=stage, request_id=trace)
 
     async def report_monitor(self, ws):
+        token = os.environ.get('RIVO_UPDATE_TOKEN') if os.environ.get('RIVO_MANAGED_NODE') == '1' else None
+        auth = {'Authorization': monitor_auth(token)} if token else {}
         # Separate pool: monitoring cannot starve business data connections.
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3)) as client:
             while True:
                 try:
-                    async with client.get(self.local + '/internal/monitor', allow_redirects=False) as response:
+                    async with client.get(self.local + '/internal/monitor', headers=auth, allow_redirects=False) as response:
                         if response.status == 200:
                             from .monitor import clean_report
                             raw = bytearray()
