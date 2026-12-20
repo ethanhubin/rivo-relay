@@ -66,6 +66,7 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
     readFile: suspend (String) -> JSONObject,
     predictMessage: suspend (String, String) -> JSONObject = { _, _ -> JSONObject() },
     readDirectory: suspend (String) -> JSONObject = { error("节点不支持目录浏览") },
+    uploadImage: suspend (String, String, ByteArray) -> JSONObject = { _, _, _ -> error("节点不支持图片上传") },
     uploadFile: suspend (String, String, java.io.File) -> JSONObject = { _, _, _ -> error("节点不支持文件上传") },
     downloadFile: suspend (String, java.io.OutputStream, (Long, Long) -> Unit) -> Unit = { _, _, _ -> error("节点不支持文件下载") },
     onQueue: (JSONObject, () -> Unit) -> Unit = { _, _ -> },
@@ -207,6 +208,11 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
     var editingImage by remember(state.id) { mutableStateOf<DraftImage?>(null) }
     var files by remember(state.id) { mutableStateOf(emptyList<JSONObject>()) }
     var preparing by remember(state.id) { mutableStateOf(false) }
+    val imageUpload = remember(state.id, draftStore, cwd) { ImageUpload() }
+    val latestUpload by rememberUpdatedState(imageUpload)
+    val latestSend by rememberUpdatedState(onConfiguredSend)
+    val imageLimit = capabilities.imageLimit - files.count { it.string("type") == "localImage" }
+    var uploading by remember(state.id) { mutableIntStateOf(0) }
     var attachmentError by remember(state.id) { mutableStateOf<String?>(null) }
     var workspaceFileDialog by remember(state.id) { mutableStateOf(false) }
     var filePath by remember(state.id) { mutableStateOf<String?>(null) }
@@ -248,13 +254,13 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
         if (preparing || !draftLoaded || busy || inputLocked) return
         scope.launch {
             preparing = true; attachmentError = null
-            val available = (10 - images.size).coerceAtLeast(0)
+            val available = (imageLimit - images.size).coerceAtLeast(0)
             try { uris.take(available).forEach { uri ->
                 val image = prepareImage(context, uri)
-                if (currentSessionId == targetId && !latestInputLocked && images.size < 10) {
+                if (currentSessionId == targetId && !latestInputLocked && images.size < imageLimit) {
                     require(images.sumOf { it.bytes.size.toLong() } + image.bytes.size <= 40L * 1024 * 1024) { "图片总大小不能超过 40 MiB" }; images = images + image
                 }
-            }; if (uris.size > available && currentSessionId == targetId) attachmentError = "最多添加 10 张图片，其余图片未添加" }
+            }; if (uris.size > available && currentSessionId == targetId) attachmentError = "最多再添加 $available 张图片，其余图片未添加" }
             catch (e: kotlinx.coroutines.CancellationException) { throw e }
             catch (e: Exception) { if (currentSessionId == targetId) attachmentError = e.message ?: "无法添加图片" }
             finally { if (currentSessionId == targetId) preparing = false }
@@ -267,7 +273,7 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
             addImages(uris)
         }
     }
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(10)) { uris ->
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(capabilities.imageLimit)) { uris ->
         if (uris.isNotEmpty() && imagePickerTarget == state.id) addImages(uris)
         imagePickerTarget = null
     }
@@ -314,8 +320,8 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
     val currentDraft = ConversationDraft(draft, images.map { StoredDraftImage(it.id, it.bytes) }, files, effectiveModel, effectiveEffort, selectedMode, selectedServiceTier, selectedSandbox, selectedApproval, pendingGoal)
     var submittedDraft by remember(state.id) { mutableStateOf<ConversationDraft?>(null) }
     val unchangedSubmission = submittedDraft != null && submittedDraft == currentDraft
-    val composerInput = remember(draft, images, files, pendingGoal, unchangedSubmission, state.pendingMessages.isEmpty()) {
-        if (unchangedSubmission || state.pendingMessages.isEmpty()) JSONArray() else runCatching {
+    val composerInput = remember(draft, images, files, pendingGoal, capabilities.canUploadImages, unchangedSubmission, state.pendingMessages.isEmpty()) {
+        if (unchangedSubmission || state.pendingMessages.isEmpty() || images.isNotEmpty() && capabilities.canUploadImages) JSONArray() else runCatching {
             nativeInputs(draft.ifBlank { pendingGoal?.let { JSONObject(it).string("objective") }.orEmpty() }, images, files)
         }.getOrDefault(JSONArray())
     }
@@ -323,7 +329,7 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
     val hideSubmitted = pendingTitle == null && hideSubmittedDraft(submissionInFlight, unchangedSubmission,
         composerInput, state.pendingMessages)
     // A masked draft is the recovery copy of an unresolved submission, not a new empty draft.
-    val textEditable = draftLoaded && !busy && !pendingFirstTurnSent && !pendingReceiptUnresolved && !hideSubmitted
+    val textEditable = draftLoaded && uploading == 0 && !busy && !pendingFirstTurnSent && !pendingReceiptUnresolved && !hideSubmitted
     LaunchedEffect(textEditable) {
         if (!textEditable) { focus.clearFocus(); keyboard?.hide() }
     }
@@ -366,11 +372,11 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         val chosenTarget = filePickerTarget
         filePickerTarget = null
-        if (chosenTarget == state.id && uris.isNotEmpty() && files.size < 16 && !preparing && !busy && !inputLocked) scope.launch {
+        if (chosenTarget == state.id && uris.isNotEmpty() && files.count { it.string("type") != "localImage" } < 16 && !preparing && !busy && !inputLocked) scope.launch {
             val sessionId = state.id ?: return@launch
             preparing = true; attachmentError = null
             try {
-                val available = (16 - files.size).coerceAtLeast(0)
+                val available = (16 - files.count { it.string("type") != "localImage" }).coerceAtLeast(0)
                 for (uri in uris.take(available)) {
                 if (currentSessionId != sessionId || latestInputLocked) break
                 val prepared = prepareFile(context, uri, capabilities.maxAttachmentBytes)
@@ -844,6 +850,8 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
                 capabilities = capabilities, serviceTier = selectedServiceTier, onServiceTier = { selectedServiceTier = it },
                 defaultSettings = defaultSettings, onSaveDefaults = onSaveDefaults)
         }
+        if (uploading > 0) Text("正在上传图片 $uploading / ${images.size}",
+            Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodySmall)
         MessageComposer(
             tokenUsage = snapshot?.tokenUsage, contextThreadId = state.id,
             text = if (hideSubmitted) "" else draft, onTextChange = { if (textEditable) draft = it }, images = if (hideSubmitted) emptyList() else images,
@@ -851,7 +859,7 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
             onRemoveImage = { image -> images = images.filterNot { it.id == image.id } },
             files = if (hideSubmitted) emptyList() else files, onRemoveFile = { reference -> files = files.filterNot { it === reference } },
             onOpenFile = { reference -> nativeFilePath(reference.string("path"), cwd)?.let(::openFile) },
-            preparing = preparing, error = attachmentError, enabled = !busy && !inputLocked && draftLoaded,
+            preparing = preparing, error = attachmentError, enabled = uploading == 0 && !busy && !inputLocked && draftLoaded,
             textEditable = textEditable, attachmentsEnabled = attachmentsEnabled,
             prediction = visiblePrediction,
             canSend = (attachmentsEnabled || images.isEmpty() && files.isEmpty()) && capabilities.allows("session.send") && (snapshot?.shouldQueueInput != true || capabilities.canQueueMessages) && (images.isEmpty() || capabilities.allows("attachments.images")) && (files.isEmpty() || capabilities.allows("files.upload")) && !(goalMode && displayedGoal == null) && !pendingReceiptUnresolved && !pendingFirstTurnSent && (pendingGoal == null || goalCapability == true) && (sendText.isNotBlank() || images.isNotEmpty() || files.isNotEmpty() || pendingGoal != null) && !state.stale && (snapshot != null || pendingTitle != null && pendingReady),
@@ -874,7 +882,7 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
                 }
             },
             focusRequest = inputFocusRequest, onPasteImages = { uris ->
-                if (attachmentsEnabled) pendingImageUris = ArrayList((pendingImageUris + uris.map { it.toString() }).take(10))
+                if (attachmentsEnabled) pendingImageUris = ArrayList((pendingImageUris + uris.map { it.toString() }).take(30))
             },
             settingsExpanded = settingsOpen, onDismissSettings = { settingsOpen = false }, settingsContent = {
                 NativeComposerSettings(snapshot?.settings, models, effectiveModel, effectiveEffort, selectedMode, !pendingReceiptUnresolved && !pendingFirstTurnSent && !busy && !blocked && !state.stale && (state.canCompose() || pendingTitle != null && pendingReady) && draftLoaded,
@@ -898,26 +906,65 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
                     }, savesToSession = onSettingsChange != null, defaultSettings = defaultSettings, onSaveDefaults = onSaveDefaults,
                     catalogNotice = modelCatalogNotice, capabilities = capabilities)
             },
-            onSend = {
+            onSend = send@{
+                if (preparing) return@send
                 val targetId = state.id
-                predictionConsumed = true
                 val sentDraft = currentDraft
-                submittedDraft = sentDraft
-                targetId?.let { onPersistDraft(it, sentDraft) }
-                val accepted = { if (currentSessionId == targetId && latestDraft == sentDraft) {
-                    followLatest = true; pendingGoal = null; draft = ""; images = emptyList<DraftImage>(); files = emptyList<JSONObject>()
-                    targetId?.let { onPersistDraft(it, ConversationDraft(model = sentDraft.model, effort = sentDraft.effort, mode = sentDraft.mode, serviceTier = sentDraft.serviceTier, sandbox = sentDraft.sandbox, approvalPolicy = sentDraft.approvalPolicy)) }
-                }
-                    Unit }
-                if (onConfiguredSend != null) onConfiguredSend(nativeInputs(sendText.ifBlank { pendingGoal?.let { JSONObject(it).string("objective") }.orEmpty() }, images, files), effectiveModel, effectiveEffort, selectedMode, selectedServiceTier.takeIf { capabilities.allows("session.service_tier") }, capabilities.filterSettings(JSONObject().apply {
+                val batch = images
+                val references = files
+                val prompt = sendText.ifBlank { pendingGoal?.let { JSONObject(it).string("objective") }.orEmpty() }
+                val settings = capabilities.filterSettings(JSONObject().apply {
                     if (pendingTitle != null) {
                         pendingGoal?.let { put("goal", JSONObject(it)) }
                         selectedSandbox?.takeUnless { it == "inherit" }?.let { put("sandbox", it) }
                         selectedApproval?.takeUnless { it == "inherit" }?.let { put("approvalPolicy", it) }
                     }
-                }), accepted)
-                else if (onSendWithMode != null) onSendWithMode(nativeInputs(sendText, images, files), effectiveModel, effectiveEffort, selectedMode, accepted)
-                else onSend(nativeInputs(sendText, images, files), effectiveModel, effectiveEffort, accepted)
+                })
+                val accepted = { if (currentSessionId == targetId && latestDraft == sentDraft) {
+                    followLatest = true; pendingGoal = null; draft = ""; images = emptyList<DraftImage>(); files = emptyList<JSONObject>()
+                    targetId?.let { onPersistDraft(it, ConversationDraft(model = sentDraft.model, effort = sentDraft.effort, mode = sentDraft.mode, serviceTier = sentDraft.serviceTier, sandbox = sentDraft.sandbox, approvalPolicy = sentDraft.approvalPolicy)) }
+                }
+                    Unit }
+                fun submit(input: JSONArray) {
+                    predictionConsumed = true
+                    submittedDraft = sentDraft
+                    targetId?.let { onPersistDraft(it, sentDraft) }
+                    val configured = latestSend
+                    if (configured != null) configured(input, effectiveModel, effectiveEffort, sentDraft.mode,
+                        sentDraft.serviceTier.takeIf { capabilities.allows("session.service_tier") }, settings, accepted)
+                    else if (onSendWithMode != null) onSendWithMode(input, effectiveModel, effectiveEffort, sentDraft.mode, accepted)
+                    else onSend(input, effectiveModel, effectiveEffort, accepted)
+                }
+                attachmentError = null
+                if (batch.size > imageLimit) {
+                    attachmentError = "当前节点最多支持 ${capabilities.imageLimit} 张图片，请减少图片后重试"
+                } else if (batch.isEmpty() || !capabilities.canUploadImages) {
+                    submit(nativeInputs(prompt, batch, references))
+                } else if (targetId != null) {
+                    preparing = true
+                    uploading = 1
+                    scope.launch {
+                        val paths = try {
+                            imageUpload.stage(batch, { mime, bytes -> uploadImage(targetId, mime, bytes) }) {
+                                if (latestUpload !== imageUpload) throw kotlinx.coroutines.CancellationException()
+                                uploading = it
+                            }
+                        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                        catch (e: Exception) {
+                            attachmentError = "第 $uploading 张图片上传失败，重新发送可继续上传。\n${e.message.orEmpty()}"
+                            return@launch
+                        } finally {
+                            preparing = false
+                            uploading = 0
+                        }
+                        if (latestUpload !== imageUpload || currentSessionId != targetId) return@launch
+                        if (latestInputLocked || latestDraft != sentDraft) {
+                            attachmentError = "会话或草稿已变化，请确认后重新发送"
+                            return@launch
+                        }
+                        submit(nativeInputs(prompt, batch, references, paths))
+                    }
+                }
             },
             onStop = { stopConfirm = true },
             queueing = capabilities.canQueueMessages && snapshot != null && canOperate && snapshot.shouldQueueInput,
@@ -978,7 +1025,7 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
     }
     if (workspaceFileDialog && capabilities.allows("files.browse") && !inputLocked) WorkspaceFilePicker(cwd, readDirectory,
         onDismiss = { workspaceFileDialog = false }, onSelect = { file ->
-            if (files.size < 16 && files.none { it.string("path") == file.string("path") }) files = files + file
+            if (files.count { it.string("type") != "localImage" } < 16 && files.none { it.string("path") == file.string("path") }) files = files + file
             workspaceFileDialog = false
         })
     if (stopConfirm && capabilities.allows("session.interrupt")) AlertDialog(onDismissRequest = { stopConfirm = false }, title = { dev.rivo.relay.ui.chat.ThemedTextContextMenu { Text("停止当前轮次？") } },

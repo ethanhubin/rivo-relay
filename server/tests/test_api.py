@@ -439,6 +439,33 @@ class ApiTests(RelayHTTPFixture, unittest.TestCase):
         self.assertEqual([('selected-project', 'movie.mp4', b'video-bytes')], uploads)
         self.assertFalse(self.native.created)
 
+    def test_binary_images_validate_before_upload_and_send_only_paths(self):
+        import hashlib
+        from relay_test_support.media import png
+        uploads = []
+        def upload(target, name, stream, size):
+            uploads.append((target, name, stream.read(size)))
+            return {'path': '/node/asset/image.png'}
+        self.native.upload_project_attachment_stream = self.native.upload_attachment_stream = upload
+        for route in ('projects', 'threads'):
+            url = f'/v1/{route}/target/attachments?name=image&imageMime=image%2Fpng'
+            self.assertEqual(401, self.request('POST', url, extra_headers={"Content-Type": "application/octet-stream"}, raw=png())[0])
+            self.assertEqual(415, self.request('POST', url, extra_headers={"Content-Type": "application/octet-stream"}, raw=b'broken', token=self.token)[0])
+            status, result, _ = self.request('POST', url, extra_headers={"Content-Type": "application/octet-stream"}, raw=png(), token=self.token)
+            self.assertEqual(200, status, result)
+            self.assertEqual({'type': 'localImage', 'path': '/node/asset/image.png',
+                              'size': len(png()), 'sha256': hashlib.sha256(png()).hexdigest()}, result)
+        self.assertEqual([('target', 'image.png', png())] * 2, uploads)
+        self.assertFalse(self.native.sent)
+        body = {'submissionId': 'staged-images', 'input': [{'type': 'localImage', 'path': result['path']}] * 30}
+        path = '/v1/threads/thread-1/turns'
+        for _ in range(2):
+            self.assertEqual(200, self.request('POST', path, body, token=self.token)[0])
+        self.assertEqual(1, len(self.native.sent))
+        self.assertEqual(body['input'], self.native.sent[0][2]['input_items'])
+        body['input'].append(body['input'][0])
+        self.assertEqual(400, self.request('POST', path, dict(body, submissionId='over-limit'), token=self.token)[0])
+
     def test_ten_full_size_images_fit_json_budget_but_eleventh_is_rejected(self):
         image = {'type': 'image', 'url': 'data:image/jpeg;base64,' + base64.b64encode(b'\0' * (1024 * 1024)).decode()}
         body = {'submissionId': 'ten-images-parity', 'input': [image] * 10}

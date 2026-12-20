@@ -1,6 +1,6 @@
 """Stage phone image bytes on the selected native host before turn RPCs.
 
-QiGuang's composer limits are ten images, 20 MiB per image and 40 MiB in
+Inline batches allow ten images, 20 MiB per image and 40 MiB in
 aggregate. Decoded bytes stay bounded; native RPCs carry small localImage paths.
 No Relay-local file path is ever substituted for a native-host path.
 """
@@ -22,6 +22,21 @@ MAX_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_TOTAL_IMAGE_BYTES = 40 * 1024 * 1024
 MAX_IMAGES = 10
 _FORMATS = {'image/jpeg': ('JPEG', '.jpg'), 'image/png': ('PNG', '.png'), 'image/webp': ('WEBP', '.webp')}
+
+
+def validate_image(raw, mime):
+    if mime not in _FORMATS:
+        raise CodexError('仅支持 JPEG、PNG、WebP 图片', code='invalid_image', http_status=415)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(raw)) as image:
+                if image.format != _FORMATS[mime][0] or image.width * image.height > 80_000_000:
+                    raise ValueError('image format or dimensions do not match')
+                image.verify()
+    except (OSError, ValueError, Image.DecompressionBombError, Image.DecompressionBombWarning) as error:
+        raise CodexError('图片内容与格式不符或无法解码', code='invalid_image', http_status=415) from error
+    return 'image' + _FORMATS[mime][1]
 
 
 def needs_image_staging(inputs):
@@ -53,15 +68,7 @@ def prepare_image_inputs(connection, cwd, inputs):
         total += len(raw)
         if total > MAX_TOTAL_IMAGE_BYTES:
             raise CodexError('本轮图片合计不能超过 40 MiB', code='images_too_large', http_status=413)
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter('error', Image.DecompressionBombWarning)
-                with Image.open(io.BytesIO(raw)) as image:
-                    if image.format != _FORMATS[mime][0] or image.width * image.height > 80_000_000:
-                        raise ValueError('image format or dimensions do not match')
-                    image.verify()
-        except (OSError, ValueError, Image.DecompressionBombError, Image.DecompressionBombWarning) as error:
-            raise CodexError('图片内容与格式不符或无法解码', code='invalid_image', http_status=415) from error
+        validate_image(raw, mime)
         staged[index] = (raw, _FORMATS[mime][1])
     result = [dict(item) for item in inputs]
     uploaded = []

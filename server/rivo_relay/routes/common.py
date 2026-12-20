@@ -30,8 +30,10 @@ def native_input(body: dict) -> list[dict] | None:
         return None
     if not isinstance(items, list) or not 1 <= len(items) <= 64:
         raise ApiError(400, "invalid_input", "input must contain 1–64 native items")
-    if sum(isinstance(item, dict) and item.get('type') in ('image', 'localImage') for item in items) > 10:
-        raise ApiError(400, 'invalid_input', '最多添加 10 张图片')
+    images = [item for item in items if isinstance(item, dict) and item.get('type') in ('image', 'localImage')]
+    limit = 30 if all(item['type'] == 'localImage' for item in images) else 10
+    if len(images) > limit:
+        raise ApiError(400, 'invalid_input', f'最多添加 {limit} 张图片')
     for item in items:
         if not isinstance(item, dict):
             raise ApiError(400, "invalid_input", "Invalid native input item")

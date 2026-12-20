@@ -267,11 +267,18 @@ class RelayApi(private val base: String, private val token: String = "", private
         uploadAttachment("/v1/projects/${encoded(projectId)}/attachments", name, file)
     suspend fun uploadTodoFile(name: String, file: java.io.File): JSONObject =
         uploadAttachment("/v1/todos/attachments", name, file)
-    private suspend fun uploadAttachment(path: String, name: String, file: java.io.File): JSONObject {
+    suspend fun uploadImage(id: String, project: Boolean, mime: String, bytes: ByteArray): JSONObject {
+        val resource = if (project) "projects" else "threads"
+        return uploadBinary("/v1/$resource/${encoded(id)}/attachments", "name=image&imageMime=${encoded(mime)}",
+            bytes.toRequestBody("application/octet-stream".toMediaType()))
+    }
+    private suspend fun uploadAttachment(path: String, name: String, file: java.io.File): JSONObject =
+        uploadBinary(path, "name=${encoded(name)}", file.asRequestBody("application/octet-stream".toMediaType()))
+
+    private suspend fun uploadBinary(path: String, query: String, body: okhttp3.RequestBody): JSONObject {
         guard(path)
         return suspendCancellableCoroutine { continuation ->
-        val body = file.asRequestBody("application/octet-stream".toMediaType())
-        val req = request("$path?name=${encoded(name)}")
+        val req = request("$path?$query")
             .newBuilder().post(body).build()
         val call = transfers.newCall(req)
         continuation.invokeOnCancellation { call.cancel() }

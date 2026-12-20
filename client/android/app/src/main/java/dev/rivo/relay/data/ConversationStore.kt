@@ -4,6 +4,8 @@ import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.UUID
@@ -140,12 +142,12 @@ class ConversationStore(private val directory: File, private val onWrite: (Strin
         }
     }
     private fun decodeDraft(json: JSONObject): ConversationDraft = runCatching {
-        ConversationDraft(json.string("text"), json.objects("images").take(10).mapNotNull {
+        ConversationDraft(json.string("text"), json.objects("images").take(30).mapNotNull {
             val bytes = runCatching { Base64.getDecoder().decode(it.string("bytes")) }.getOrNull()
             if (bytes != null && bytes.size <= 20 * 1024 * 1024) StoredDraftImage(it.string("id"), bytes) else null
-        }, json.objects("files").take(16).filter {
+        }, json.objects("files").take(46).filter {
             when (it.string("type")) {
-                "mention", "skill", "localAudio" -> it.string("path").isNotBlank()
+                "mention", "skill", "localAudio", "localImage" -> it.string("path").isNotBlank()
                 "audio" -> it.string("url").isNotBlank()
                 else -> false
             }
@@ -160,7 +162,7 @@ class ConversationStore(private val directory: File, private val onWrite: (Strin
             val key = directory.absolutePath to threadId
             waiting[key]?.draft ?: currentWrite?.takeIf { it.first == key }?.second?.draft
         }
-        return queued ?: synchronized(lock) { read("draft-${digest(threadId)}", DRAFT_LIMIT)?.let(::decodeDraft) ?: ConversationDraft() }
+        return queued ?: synchronized(lock) { readDraft("draft-${digest(threadId)}") ?: ConversationDraft() }
     }
     private fun rememberDraft(threadId: String, draft: ConversationDraft) = synchronized(writerLock) {
         latestDrafts.remove(threadId); latestDrafts[threadId] = draft
@@ -179,7 +181,7 @@ class ConversationStore(private val directory: File, private val onWrite: (Strin
         val recoverable = sentDraftCheckpoints().entries.firstOrNull { it.value.string("threadId") == threadId && it.value.string("status") == "pending" }
         val draft = if (recoverable != null && !recoverable.value.optBoolean("preserveNewerDraft") &&
             (current.empty || matchesFingerprint(current, recoverable.value.string("baselineFingerprint")))) synchronized(lock) {
-            read("sent-input-${digest(recoverable.key)}", DRAFT_LIMIT)?.let(::decodeDraft) ?: current
+            readDraft("sent-input-${digest(recoverable.key)}") ?: current
         } else current
         val accepted = sentDraftCheckpoints().values.firstOrNull { it.string("threadId") == threadId &&
             it.string("status") == "accepted" && matchesFingerprint(draft, it.string("fingerprint")) }
@@ -189,8 +191,8 @@ class ConversationStore(private val directory: File, private val onWrite: (Strin
     private fun draftJson(draft: ConversationDraft) = JSONObject().put("text", draft.text).put("model", draft.model)
         .put("effort", draft.effort).put("mode", draft.mode).put("serviceTier", draft.serviceTier).put("sandbox", draft.sandbox).put("approvalPolicy", draft.approvalPolicy)
         .put("pendingGoal", draft.pendingGoal)
-        .put("files", JSONArray(draft.files.take(16)))
-        .put("images", JSONArray(draft.images.take(10).filter { it.bytes.size <= 20 * 1024 * 1024 }.map {
+        .put("files", JSONArray(draft.files.take(46)))
+        .put("images", JSONArray(draft.images.take(30).filter { it.bytes.size <= 20 * 1024 * 1024 }.map {
             JSONObject().put("id", it.id).put("bytes", Base64.getEncoder().encodeToString(it.bytes))
         }))
     private fun canonicalJson(value: Any?): String = when (value) {
@@ -204,15 +206,15 @@ class ConversationStore(private val directory: File, private val onWrite: (Strin
         val hash = MessageDigest.getInstance("SHA-256")
         fun add(bytes: ByteArray) { hash.update(java.nio.ByteBuffer.allocate(4).putInt(bytes.size).array()); hash.update(bytes) }
         add(canonicalJson(draftJson(draft.copy(images = emptyList()))).toByteArray())
-        draft.images.take(10).filter { it.bytes.size <= 20 * 1024 * 1024 }.forEach { add(it.id.toByteArray()); add(it.bytes) }
+        draft.images.take(30).filter { it.bytes.size <= 20 * 1024 * 1024 }.forEach { add(it.id.toByteArray()); add(it.bytes) }
         return "v2:" + hash.digest().joinToString("") { "%02x".format(it) }
     }
     private fun matchesFingerprint(draft: ConversationDraft, expected: String) =
         if (expected.startsWith("v2:")) draftFingerprint(draft) == expected else digest(canonicalJson(draftJson(draft))) == expected
 
     private fun freezeDraft(draft: ConversationDraft) = draft.copy(
-        images = draft.images.take(10).filter { it.bytes.size <= 20 * 1024 * 1024 }.map { it.copy(bytes = it.bytes.copyOf()) },
-        files = draft.files.take(16).map { JSONObject(it.toString()) })
+        images = draft.images.take(30).filter { it.bytes.size <= 20 * 1024 * 1024 }.map { it.copy(bytes = it.bytes.copyOf()) },
+        files = draft.files.take(46).map { JSONObject(it.toString()) })
     /** Capture the queued object before yielding; image/file cloning and fallback disk reads run on IO. */
     fun captureDraftAsync(threadId: String): Deferred<ConversationDraft> {
         val queued = currentDraft(threadId)
@@ -221,16 +223,14 @@ class ConversationStore(private val directory: File, private val onWrite: (Strin
     fun captureDraft(threadId: String): ConversationDraft = freezeDraft(latestDraft(threadId))
     suspend fun checkpointSentDraft(submissionId: String, threadId: String, draft: ConversationDraft? = null) = withContext(Dispatchers.IO) {
         val frozenDraft = draft ?: captureDraft(threadId)
-        val baseline = synchronized(lock) { read("draft-${digest(threadId)}", DRAFT_LIMIT)?.let(::decodeDraft) ?: ConversationDraft() }
-        val latest = captureDraft(threadId)
+        val baseline = synchronized(lock) { readDraft("draft-${digest(threadId)}") ?: ConversationDraft() }
+        val latest = currentDraft(threadId) ?: latestDraft(threadId)
         val fingerprint = draftFingerprint(frozenDraft)
         val preserveNewerDraft = !latest.empty && draftFingerprint(latest) != fingerprint
         // Persist the frozen input independently before awaiting the normal draft writer.
         // A newer edit may coalesce that writer, but cannot erase the submitted bytes.
         withContext(Dispatchers.IO) { synchronized(lock) {
-            val frozen = draftJson(frozenDraft).toString()
-            require(frozen.toByteArray().size <= DRAFT_LIMIT) { "草稿过大，无法保存在手机" }
-            write("sent-input-${digest(submissionId)}", frozen)
+            writeDraft("sent-input-${digest(submissionId)}", frozenDraft)
         } }
         val settings = draftJson(frozenDraft.copy(text = "", images = emptyList(), files = emptyList(), pendingGoal = null))
         putRecoveryMetadata("sent-draft:$submissionId", JSONObject().put("threadId", threadId)
@@ -238,7 +238,7 @@ class ConversationStore(private val directory: File, private val onWrite: (Strin
             .put("preserveNewerDraft", preserveNewerDraft)
             .put("settings", settings).put("status", "pending").toString())
         // Keep any newer local edit; the immutable submitted bytes above remain recoverable.
-        saveDraftOrdered(threadId, captureDraft(threadId))
+        saveDraftOrdered(threadId, currentDraft(threadId) ?: latestDraft(threadId))
     }
     fun sentDraftCheckpoints(): Map<String, JSONObject> = synchronized(metadataLock) {
         metadata.keys().asSequence().filter { it.startsWith("sent-draft:") }.mapNotNull { key ->
@@ -295,13 +295,63 @@ class ConversationStore(private val directory: File, private val onWrite: (Strin
         synchronized(lock) {
             val name = "draft-${digest(threadId)}"
             if (draft.empty) { file(name).delete(); return@synchronized }
-            val json = draftJson(draft)
-            val text = json.toString()
-            require(text.toByteArray().size <= DRAFT_LIMIT) { "草稿过大，无法保存在手机" }
-            // Unsent user work is durable data, never evicted by the bounded history cache.
-            write(name, text)
+            writeDraft(name, draft)
         }
     }
+
+    // Metadata followed by length-prefixed originals in one atomic file. Older JSON
+    // drafts and checkpoints remain readable. Avoid a batch-sized Base64 string.
+    private fun writeDraft(name: String, draft: ConversationDraft) {
+        if (draft.images.isEmpty()) {
+            val text = draftJson(draft).toString()
+            require(text.toByteArray().size <= DRAFT_LIMIT) { "草稿过大，无法保存在手机" }
+            return write(name, text)
+        }
+        val metadata = draftJson(draft.copy(images = emptyList())).toString().toByteArray()
+        require(draft.images.size <= 30 && draft.images.all { it.bytes.size <= 20 * 1024 * 1024 } &&
+            draft.images.sumOf { it.bytes.size.toLong() } <= 40L * 1024 * 1024) { "草稿图片超过限制" }
+        atomicWrite(name) { stream ->
+            val out = DataOutputStream(stream.buffered())
+            out.writeUTF("RivoDraft1")
+            out.writeInt(metadata.size)
+            out.write(metadata)
+            out.writeInt(draft.images.size)
+            draft.images.forEach {
+                out.writeUTF(it.id)
+                out.writeInt(it.bytes.size)
+                out.write(it.bytes)
+            }
+            out.flush()
+            require(out.size() <= DRAFT_LIMIT) { "草稿过大，无法保存在手机" }
+        }
+    }
+
+    private fun readDraft(name: String): ConversationDraft? = runCatching {
+        val source = file(name)
+        if (!source.isFile || source.length() > DRAFT_LIMIT) return null
+        DataInputStream(source.inputStream().buffered()).use { input ->
+            input.mark(1)
+            if (input.read() != 0) return read(name, DRAFT_LIMIT)?.let(::decodeDraft)
+            input.reset()
+            require(input.readUTF() == "RivoDraft1")
+            val length = input.readInt()
+            require(length in 1..source.length())
+            val metadata = ByteArray(length).also { input.readFully(it) }
+            val count = input.readInt()
+            require(count in 1..30)
+            var remaining = 40 * 1024 * 1024
+            val images = List(count) {
+                val id = input.readUTF()
+                val size = input.readInt()
+                require(size in 0..minOf(remaining, 20 * 1024 * 1024))
+                remaining -= size
+                StoredDraftImage(id, ByteArray(size).also { input.readFully(it) })
+            }
+            require(input.read() == -1)
+            decodeDraft(JSONObject(metadata.decodeToString())).copy(images = images)
+        }
+    }.getOrNull()
+
     private fun putRecoveryMetadata(key: String, value: String?) = commitMetadata(mapOf(key to value))
     fun defaultSettings(): JSONObject? = getMetadata("codex-default-settings")?.let {
         runCatching { JSONObject(it) }.getOrNull()
@@ -578,11 +628,14 @@ class ConversationStore(private val directory: File, private val onWrite: (Strin
         val source = file(name)
         if (!source.isFile || source.length() > limit) null else JSONObject(source.readText())
     }.getOrNull()
-    private fun write(name: String, content: String) {
+    private fun write(name: String, content: String) = atomicWrite(name) { it.write(content.toByteArray()) }
+    private fun atomicWrite(name: String, save: (java.io.FileOutputStream) -> Unit) {
         check(directory.isDirectory || directory.mkdirs()) { "无法保存本机草稿" }
         val temporary = File(directory, "$name.tmp")
-        temporary.outputStream().use { stream -> stream.write(content.toByteArray()); stream.fd.sync() }
-        check(temporary.renameTo(file(name))) { "无法保存本机草稿" }
+        try {
+            temporary.outputStream().use { stream -> save(stream); stream.fd.sync() }
+            check(temporary.renameTo(file(name))) { "无法保存本机草稿" }
+        } finally { temporary.delete() }
         onWrite(name)
     }
     private fun prune(prefix: String, keep: Int) {
