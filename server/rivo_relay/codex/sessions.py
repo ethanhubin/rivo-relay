@@ -339,7 +339,7 @@ class CodexService(SessionHandoffMixin):
                     if thread.get('id') != thread_id:
                         return 'thread_read_failed'
                     failure = 'history_unavailable'
-                    conflict = self._verify_error_turn(thread_id)
+                    conflict = self._verify_terminal_turn(thread_id)
                     if conflict:
                         return conflict
                     failure = 'goal_unverified'
@@ -377,11 +377,21 @@ class CodexService(SessionHandoffMixin):
         except Exception:
             return failure
 
-    def _verify_error_turn(self, thread_id):
+    def completed_after_stdio_upgrade(self, thread_id, turn_id):
+        """Read a receipt without resuming or transferring a stale writer."""
+        if not turn_id or getattr(self.connection, 'mode', None) != 'stdio':
+            return False
+        pool = self.connection.native
+        with pool.upgraded_metadata(thread_id) as query:
+            if query is None or self._verify_terminal_turn(thread_id, query=query, completed_id=turn_id):
+                return False
+        return self.connection.native is pool
+
+    def _verify_terminal_turn(self, thread_id, *, query=None, completed_id=None):
         from ..read_budget import read_lock
-        # systemError can persist after a failed turn. Check the latest persisted
-        # outcome against live notifications without loading items or changing ownership.
-        page = self.connection.request('thread/turns/list', {
+        # Compare the latest persisted outcome with live notifications without
+        # loading items or changing ownership.
+        page = (query or self.connection).request('thread/turns/list', {
             'threadId': thread_id, 'limit': 1, 'sortDirection': 'desc', 'itemsView': 'notLoaded',
         }, timeout=2)
         turns = page.get('data')
@@ -393,6 +403,8 @@ class CodexService(SessionHandoffMixin):
             return 'running_turn'
         if (not isinstance(turn.get('id'), str) or not turn['id'].strip()
                 or turn.get('status') not in TERMINAL or turn.get('threadId', thread_id) != thread_id):
+            return 'turn_unverified'
+        if completed_id is not None and (turn['id'] != completed_id or turn['status'] != 'completed'):
             return 'turn_unverified'
         with read_lock(self._lock):
             if thread_id in self._active:

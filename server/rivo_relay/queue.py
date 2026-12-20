@@ -302,7 +302,14 @@ class ExecutionQueue:
         try:
             with self._gate(thread_id):
                 if self.stopping.is_set(): return
-                snapshot = self.codex.get_session(thread_id)
+                try:
+                    snapshot = self.codex.get_session(thread_id)
+                except CodexError as error:
+                    # A replaced writer can no longer attest its local history.
+                    # Only settle an exact completion. Never dispatch on this path.
+                    if error.code in ('native_history_unavailable', 'native_host_unverified'):
+                        self._check_upgraded_turn(thread_id)
+                    return
                 if self.stopping.is_set(): return
                 self._reconcile_unknown(thread_id, snapshot)
                 items = self.list(thread_id)
@@ -345,6 +352,23 @@ class ExecutionQueue:
         except Exception:
             # Read failures leave waiting work intact. No dispatch took place.
             return
+
+    def _check_upgraded_turn(self, thread_id):
+        check = getattr(self.codex, 'completed_after_stdio_upgrade', None)
+        if not check or self.stopping.is_set():
+            return
+        items = self.list(thread_id)
+        if not items or items[0]['status'] != 'running':
+            return
+        item = items[0]
+        if check(thread_id, item['turnId']) is not True or self.stopping.is_set():
+            return
+        with self.db.transaction() as c:
+            changed = c.execute("""UPDATE queued_tasks SET status='done',error=NULL,revision=revision+1
+                WHERE id=? AND thread_id=? AND status='running' AND turn_id=? AND revision=?""",
+                (item['id'], thread_id, item['turnId'], item['revision'])).rowcount
+        if changed:
+            self._notify(thread_id)
 
     def _run(self):
         while not self.stopping.is_set():

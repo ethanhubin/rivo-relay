@@ -303,6 +303,107 @@ class RecoveryTests(unittest.TestCase):
         self.assertTrue(writer.closed)
         self.assertIsNone(self.recovery.issue())
 
+    def queue_turn(self, status='running'):
+        with self.app.db.transaction() as db:
+            db.execute("INSERT INTO connections VALUES ('phone','digest','Phone',1,NULL)")
+            db.execute("""INSERT INTO queued_tasks(id,connection_id,thread_id,payload_json,status,
+                       position,created_at,turn_id) VALUES ('q','phone','t','{"input":[]}',?,1,1,'turn')""",
+                       (status,))
+
+    def test_queued_writer_survives_query_swap_and_new_session_can_start(self):
+        writer = self.bind()
+        self.queue_turn('waiting')
+        self.service._active['t'] = 'live'
+        self.old.metadata.request = Mock(return_value={'data': []})
+        self.replace()
+        self.assertEqual('metadata_recovered', self.recovery.check())
+        self.assertFalse(self.gate.acquire(self.app))
+        self.assertFalse(self.gate.reserve_restart(self.app, self.fail))
+        self.children[1].native_host_info.return_value = {'codexHome': str(self.runtime.codex_home)}
+        self.old.factory = Backend
+        created = self.runtime.request('thread/start', {})['thread']['id']
+        self.assertTrue(self.old.owns(created))
+        self.assertEqual('waiting', self.app.queue.list('t')[0]['status'])
+        self.assertEqual({'t': 'live'}, self.service._active)
+        self.assertFalse(writer.closed or writer.request.called)
+
+    def test_stale_writer_queue_needs_exact_completed_turn_before_full_rotation(self):
+        writer = self.bind()
+        self.queue_turn()
+        self.old.metadata.request = Mock(return_value={'data': []})
+        self.replace()
+        self.assertEqual('metadata_recovered', self.recovery.check())
+        self.assertEqual('queue_pending_or_unknown', self.recovery.check())
+        self.assertFalse(writer.closed)
+        query = self.old.metadata
+        query.request = Mock()
+        unavailable = CodexError('stale', code='native_history_unavailable')
+        with patch.object(self.service, 'get_session', side_effect=unavailable), patch(
+                'rivo_relay.codex.owned_writer.verify_runtime', return_value=self.runtime.codex_home):
+            for turn in ({'id': 'turn', 'status': 'inProgress'}, {'id': 'other', 'status': 'completed'},
+                         {'id': 'turn', 'status': 'completed', 'threadId': 'other'}):
+                query.request.return_value = {'data': [turn]}
+                self.app.queue.tick()
+                self.assertEqual('running', self.app.queue.list('t')[0]['status'])
+            query.request.return_value = {'data': [{'id': 'turn', 'status': 'completed'}]}
+            self.service._active['t'] = 'turn'
+            self.app.queue.tick()
+            self.assertEqual('running', self.app.queue.list('t')[0]['status'])
+            self.service._active.clear()
+            self.app.queue.tick()
+        self.assertEqual([], self.app.queue.list('t'))
+        self.assertFalse(writer.request.called)
+        self.assertEqual(['thread/turns/list'] * 5, [c.args[0] for c in query.request.call_args_list])
+        self.assertEqual('recovered', self.recovery.check())
+        self.assertTrue(writer.closed)
+        self.assertIsNone(self.recovery.issue())
+
+    def test_query_swap_respects_queue_tick_uncertainty_and_final_recheck(self):
+        self.queue_turn('unknown')
+        self.replace()
+        with self.app.queue._tick_lock:
+            self.assertEqual('queue_check_busy', self.recovery.check())
+        for state in ('unknown', 'dispatching'):
+            self.app.queue._set('q', state)
+            self.assertEqual('queue_pending_or_unknown', self.recovery.check())
+        self.assertEqual(1, len(self.children))
+        self.app.queue._set('q', 'running')
+        def change(*args, **kwargs):
+            self.app.queue._set('q', 'dispatching')
+            return {'data': []}
+        self.old.metadata.request = change
+        self.assertEqual('waiting_idle', self.recovery.check())
+        self.assertTrue(self.children[1].closed)
+        self.assertFalse(self.children[0].closed)
+
+    def test_queue_never_masks_uncertain_submission(self):
+        self.queue_turn()
+        self.replace()
+        with self.app.db.transaction() as db:
+            db.execute("""INSERT INTO submissions(id,connection_id,operation,target_json,payload_hash,
+                       status,created_at,updated_at) VALUES ('s','phone','thread.turns','"t"',
+                       'hash','unknown',1,1)""")
+        self.assertEqual('submission_pending_or_unknown', self.recovery.check())
+        self.assertEqual(1, len(self.children))
+        self.assertFalse(self.children[0].closed)
+
+    def test_second_upgrade_during_receipt_check_leaves_queue_untouched(self):
+        self.bind()
+        self.queue_turn()
+        self.old.metadata.request = Mock(return_value={'data': []})
+        self.replace()
+        self.assertEqual('metadata_recovered', self.recovery.check())
+        def changed(*args, **kwargs):
+            self.replace(b'third')
+            return {'data': [{'id': 'turn', 'status': 'completed'}]}
+        self.old.metadata.request = Mock(side_effect=changed)
+        with patch.object(self.service, 'get_session', side_effect=CodexError(
+                'stale', code='native_host_unverified')), patch(
+                'rivo_relay.codex.owned_writer.verify_runtime', return_value=self.runtime.codex_home):
+            self.app.queue.tick()
+        self.old.metadata.request.assert_called_once()
+        self.assertEqual('running', self.app.queue.list('t')[0]['status'])
+
     def test_query_transport_requires_empty_page_and_no_pending_interaction(self):
         writer = self.bind()
         self.replace()

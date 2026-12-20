@@ -543,6 +543,28 @@ class SessionWriters:
         with self._lock:
             return self._writers.get(thread_id, self.metadata)
 
+    @contextmanager
+    def upgraded_metadata(self, thread_id):
+        """Pin a verified, newer query process for read-only receipt checks."""
+        with self._lock:
+            writer, query = self._writers.get(thread_id), self.metadata
+        if writer is None or not isinstance(query, StdioMetadata):
+            yield None
+            return
+        executable = query._descriptor['executable']
+        image = executable_identity(executable)
+        if not image or query._writer.image != image or writer.image in (None, image):
+            yield None
+            return
+        host = query.native_host_info()
+        if verify_runtime(host) != self.codex_home:
+            yield None
+            return
+        yield query
+        if (self.metadata is not query or self.history_host_connection(thread_id) is not writer
+                or query.native_host_info() != host or executable_identity(executable) != image):
+            raise CodexError('核对任务期间原生连接已变化', code='history_changed', http_status=409)
+
     def _request_history(self, params, *, timeout=None):
         self._ensure_metadata()
         generation = self.metadata.generation
