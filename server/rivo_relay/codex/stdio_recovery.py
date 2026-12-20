@@ -55,7 +55,13 @@ class StdioRecovery:
         stale = metadata._writer.image not in (None, executable_identity(self.executable))
         if self.blocker and not stale:
             return 'waiting_idle'
-        reason = self.app.update_gate.maintenance_blocker(self.app)
+        gate = self.app.update_gate
+        reason = gate.maintenance_blocker(self.app)
+        if stale and reason == 'queue_pending_or_unknown':
+            # A queued turn may need a healthy query process to confirm its
+            # receipt. Never grant a pool rotation on this narrower check.
+            self.blocker = reason
+            reason = gate.maintenance_blocker(self.app, metadata_only=True)
         if reason:
             return reason
         candidate = SessionWriters(StdioMetadata(self.executable, self.runtime.codex_home))
@@ -89,12 +95,12 @@ class StdioRecovery:
                     previous.close()
                 return True
 
-            gate = self.app.update_gate
             if not self.blocker and gate.run_when_idle(self.app, blocker, rotate):
                 return 'recovered'
             if not self.blocker:
                 self.blocker = gate.reason
-            if stale and (self.blocker in NATIVE_UPDATE_BLOCKERS or self.blocker == 'unstarted_thread'):
+            if stale and (self.blocker in NATIVE_UPDATE_BLOCKERS
+                          or self.blocker in ('unstarted_thread', 'queue_pending_or_unknown')):
                 def metadata_blocker():
                     # Metadata reads must never acquire a thread. Require an
                     # explicit empty page even when a session writer is busy.
@@ -106,7 +112,7 @@ class StdioRecovery:
                     return (not self.stop.is_set() and self.runtime.native is previous
                             and previous.replace_idle_metadata(candidate, expected, self.executable))
 
-                if gate.run_when_idle(self.app, metadata_blocker, refresh):
+                if gate.run_when_idle(self.app, metadata_blocker, refresh, metadata_only=True):
                     return 'metadata_recovered'
             return 'waiting_idle'
         finally:

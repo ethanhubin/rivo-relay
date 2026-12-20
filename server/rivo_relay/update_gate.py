@@ -34,7 +34,7 @@ class UpdateGate:
         with self.lock:
             self.requests -= 1
 
-    def _local_idle(self, app, details=None):
+    def _local_idle(self, app, details=None, *, metadata_only=False):
         self.reason = 'active_requests'
         if self.requests:
             return False
@@ -52,8 +52,9 @@ class UpdateGate:
             with app.db.read() as db:
                 self.reason = 'queue_pending_or_unknown'
                 queued = db.execute("""SELECT DISTINCT thread_id, status FROM queued_tasks
-                    WHERE status IN ('waiting','dispatching','running','unknown') LIMIT ?""",
-                    (MAX_SESSIONS + 1,)).fetchall()
+                    WHERE status IN ('waiting','dispatching','running','unknown')
+                    AND (NOT ? OR status IN ('dispatching','unknown')) LIMIT ?""",
+                    (metadata_only, MAX_SESSIONS + 1)).fetchall()
                 if queued:
                     if details is not None:
                         details.extend((tid, 'queue_' + status) for tid, status in queued)
@@ -92,29 +93,38 @@ class UpdateGate:
 
         return self._reserve(app, blocker, maintenance=True)
 
-    def maintenance_blocker(self, app):
+    def maintenance_blocker(self, app, *, metadata_only=False):
         # Preflight only. Never take over an update trial or an issued lease.
         with self.lock:
             if self.until > time.monotonic():
                 return 'waiting_idle'
             previous = self.reason
             try:
-                return None if self._local_idle(app) else self.reason
+                return None if self._local_idle(app, metadata_only=metadata_only) else self.reason
             finally:
                 self.reason = previous
 
-    def run_when_idle(self, app, blocker, action):
+    def run_when_idle(self, app, blocker, action, *, metadata_only=False):
         """Use the same admission checks without issuing or borrowing a stop lease."""
-        if not self._reserve(app, blocker, maintenance=True):
+        if not self._reserve(app, blocker, maintenance=True, metadata_only=metadata_only):
             return False
         try:
-            return action()
+            if not metadata_only:
+                return action()
+            # Waiting/running rows can wake the queue between the last check
+            # and publication. Exclude a tick only for the short pointer swap.
+            if not app.queue._tick_lock.acquire(blocking=False):
+                return False
+            try:
+                return action()
+            finally:
+                app.queue._tick_lock.release()
         finally:
             with self.lock:
                 self.until = 0
                 self.reason = 'not_checked'
 
-    def _reserve(self, app, blocker, *, maintenance, stop_lease=None):
+    def _reserve(self, app, blocker, *, maintenance, stop_lease=None, metadata_only=False):
         details = []
         if not self.lock.acquire(blocking=False):
             return False
@@ -133,7 +143,7 @@ class UpdateGate:
                 self.lease = None
             elif self.until > now:
                 return not maintenance and self.reason == 'ready'
-            if not self._local_idle(app, details):
+            if not self._local_idle(app, details, metadata_only=metadata_only):
                 self.last_block = report(self.reason, details)
                 return False
             reservation = secrets.token_hex(16)
@@ -161,7 +171,7 @@ class UpdateGate:
                 if reason is not None:
                     self.reason = reason
                     return False
-                if not self._local_idle(app, details):
+                if not self._local_idle(app, details, metadata_only=metadata_only):
                     return False
                 if time.monotonic() >= deadline:
                     self.reason = 'native_check_timeout'
