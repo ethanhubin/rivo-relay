@@ -8,7 +8,7 @@ data class RuntimeOperation(val supported: Boolean, val available: Boolean, val 
 class RuntimeCapabilities private constructor(private val operations: Map<String, RuntimeOperation>?, val maxAttachmentBytes: Long = 1024L * 1024 * 1024, private val pending: Boolean = false) {
     fun operation(id: String): RuntimeOperation = operations?.get(id)
         ?: settingFallbacks[id]?.let { operation(it) }
-        ?: if (operations == null && id != "session.queue.native" && id != "attachments.imageUpload") RuntimeOperation(true, true) else RuntimeOperation(false, false, "unsupported")
+        ?: if (operations == null && id != "session.queue.native" && id != "attachments.imageUpload" && id != "attachments.imageResume") RuntimeOperation(true, true) else RuntimeOperation(false, false, "unsupported")
     fun allows(id: String) = operation(id).let { it.supported && it.available }
     val canUploadImages get() = allows("attachments.imageUpload") && allows("files.upload") && allows("attachments.images")
     val imageLimit get() = if (canUploadImages) 30 else 10

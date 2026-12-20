@@ -62,6 +62,8 @@ class RelayApp:
         self.sessions = SessionService(self.backend, self.backend_capabilities, self.queue)
         self.download_links = {}
         self.download_lock = threading.Lock()
+        from .image_uploads import ImageUploads
+        self.image_uploads = ImageUploads(config.workspace)
         self.file_transfer_slots = threading.BoundedSemaphore(2)
         self.media = MediaService(config.workspace, codex)
         self.speech = SpeechService(workspace=config.workspace)

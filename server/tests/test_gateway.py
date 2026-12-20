@@ -107,6 +107,29 @@ class GatewayTests(GatewayFixture, unittest.IsolatedAsyncioTestCase):
         async with self.client.get(self.url + '/private') as response:
             self.assertEqual(response.status, 404)
 
+    async def test_upload_keeps_tunnel_alive_while_pong_is_queued_behind_data(self):
+        # Compress the VPS 20s/10s heartbeat window. A congested download to the
+        # node can queue a gateway ping behind data for longer than its deadline.
+        from aiohttp import ClientWebSocketResponse
+        socket = web.WebSocketResponse
+        pong = ClientWebSocketResponse.pong
+        async def delayed_pong(ws, *args, **kwargs):
+            await asyncio.sleep(.4)
+            await pong(ws, *args, **kwargs)
+        async def stream():
+            for _ in range(16):
+                yield b'a' * 16384
+                await asyncio.sleep(.05)
+        with patch('rivo_relay.gateway.server.web.WebSocketResponse',
+                   side_effect=lambda **kw: socket(**dict(kw, heartbeat=.35))), \
+                patch.object(ClientWebSocketResponse, 'pong', delayed_pong), \
+                patch('rivo_relay.gateway.connector.UPLOAD_PING_INTERVAL', .06):
+            async with self.client.post(self.url + '/v1/echo', data=stream(),
+                                        headers={'Content-Length': str(16 * 16384)}) as response:
+                self.assertEqual(200, response.status)
+                self.assertEqual(16 * 16384, (await response.json())['size'])
+        self.assertEqual(1, self.writes)
+
     async def test_streaming_upload_headers_query_and_download(self):
         data = b'abcd' * 1024 * 1024
         async with self.client.post(self.url + '/v1/echo?name=a%2Bb%20c', data=data, headers={'Authorization': 'Bearer test'}) as response:

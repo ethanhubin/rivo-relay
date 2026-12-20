@@ -269,7 +269,19 @@ class RelayApi(private val base: String, private val token: String = "", private
         uploadAttachment("/v1/todos/attachments", name, file)
     suspend fun uploadImage(id: String, project: Boolean, mime: String, bytes: ByteArray): JSONObject {
         val resource = if (project) "projects" else "threads"
-        return uploadBinary("/v1/$resource/${encoded(id)}/attachments", "name=image&imageMime=${encoded(mime)}",
+        val path = "/v1/$resource/${encoded(id)}/attachments"
+        val type = "application/octet-stream".toMediaType()
+        val capabilities = runtimeCapabilities.value
+        if (capabilities.canUploadImages && capabilities.allows("attachments.imageResume")) {
+            val digest = imageDigest(bytes)
+            val query = "mime=${encoded(mime)}&size=${bytes.size}&sha256=$digest"
+            return resumeImage(bytes.size, digest) { offset, length ->
+                recovery?.awaitDownloadConnection()
+                uploadBinary("$path/chunks", "$query&offset=$offset",
+                    bytes.toRequestBody(type, offset.coerceAtLeast(0), length))
+            }
+        }
+        return uploadBinary(path, "name=image&imageMime=${encoded(mime)}",
             bytes.toRequestBody("application/octet-stream".toMediaType()))
     }
     private suspend fun uploadAttachment(path: String, name: String, file: java.io.File): JSONObject =
@@ -286,8 +298,15 @@ class RelayApi(private val base: String, private val token: String = "", private
             override fun onFailure(call: Call, e: IOException) { if (continuation.isActive) continuation.resumeWithException(e) }
             override fun onResponse(call: Call, response: Response) {
                 try { response.use {
-                    val json = JSONObject(response.body?.string().orEmpty())
-                    if (!response.isSuccessful) throw IOException(json.optJSONObject("error")?.string("message") ?: "文件上传失败")
+                    val raw = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        val error = runCatching { JSONObject(raw).optJSONObject("error") }.getOrNull()
+                        throw ApiException(response.code, error?.string("code").orEmpty(),
+                            error?.string("message")?.takeIf(String::isNotBlank) ?: "文件上传失败（${response.code}）")
+                    }
+                    val json = try { JSONObject(raw) } catch (e: org.json.JSONException) {
+                        throw IOException("未收到完整上传回执", e)
+                    }
                     if (continuation.isActive) continuation.resume(json)
                 } } catch (e: Exception) { if (continuation.isActive) continuation.resumeWithException(e) }
             }
