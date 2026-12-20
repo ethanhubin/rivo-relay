@@ -16,6 +16,10 @@ from .server import CHUNK, headers
 
 log = logging.getLogger(__name__)
 
+# The gateway's ping can sit behind the very upload it is monitoring.
+# Use the reverse direction before its 20s idle timer, without a second reader.
+UPLOAD_PING_INTERVAL = 8
+
 
 class Connector:
     def __init__(self, base: str, key: dict, local_port: int, *, on_ready=None):
@@ -88,8 +92,18 @@ class Connector:
                     # monitor propagates cancellation even while upstream is idle.
                     await ws.receive()
 
+                async def keep_upload_alive():
+                    while True:
+                        await asyncio.sleep(UPLOAD_PING_INTERVAL)
+                        if stage != 'upstream_headers' or ws.closed:
+                            return
+                        await ws.ping()
+
                 forwarding = asyncio.create_task(forward())
                 watcher = asyncio.create_task(disconnected())
+                tasks = [forwarding, watcher]
+                if length:
+                    tasks.append(asyncio.create_task(keep_upload_alive()))
                 try:
                     finished, _ = await asyncio.wait({forwarding, watcher}, return_when=asyncio.FIRST_COMPLETED)
                     if forwarding in finished:
@@ -100,8 +114,9 @@ class Connector:
                         # 10-second close timer while megabytes may still be queued.
                         await asyncio.wait_for(watcher, 180)
                 finally:
-                    forwarding.cancel(); watcher.cancel()
-                    await asyncio.gather(forwarding, watcher, return_exceptions=True)
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
         except asyncio.CancelledError:
             raise
         except Exception as error:

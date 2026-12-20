@@ -1,15 +1,9 @@
 package dev.rivo.relay.ui.chat
 
-import kotlinx.coroutines.Dispatchers
+import dev.rivo.relay.data.imageDigest
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.withContext
 import org.json.JSONObject
-import java.security.MessageDigest
-
-internal suspend fun imageDigest(bytes: ByteArray): String = withContext(Dispatchers.Default) {
-    MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
-}
 
 /** One composer and destination only. Never cache a failed upload or a turn submission. */
 internal class ImageUpload {

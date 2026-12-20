@@ -20,6 +20,7 @@ from .events import event_frames
 from .observability import error_code, event, request_id, request_trace, route_kind
 
 from .codex.files import MAX_TRANSFER_BYTES
+from .image_uploads import CHUNK_BYTES
 from .codex.image_inputs import MAX_IMAGE_BYTES, validate_image
 from .codex.native_download import byte_range
 from .speech import MAX_SPEECH_BYTES, MAX_CHUNK_BYTES
@@ -238,13 +239,29 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             self.app.file_transfer_slots.release()
 
-    def read_bounded(self, limit):
+    def receive_image_chunk(self, owner, path, query):
+        for operation in ('files.upload', 'attachments.images', 'attachments.imageUpload', 'attachments.imageResume'):
+            self.app.require_capability(operation)
+        if self.headers.get_content_type() != "application/octet-stream":
+            raise ApiError(415, 'invalid_request', '图片需要二进制上传')
+        if not self.app.file_transfer_slots.acquire(blocking=False):
+            raise ApiError(429, 'transfer_busy', '文件传输繁忙，请稍后重试')
+        try:
+            self.connection.settimeout(120)
+            raw = self.read_bounded(CHUNK_BYTES, allow_empty=True)
+            upload = (self.app.codex.upload_project_attachment_stream if path[1] == 'projects'
+                      else self.app.codex.upload_attachment_stream)
+            return self.app.image_uploads.receive(owner, path[1], path[2], query, raw, upload)
+        finally:
+            self.app.file_transfer_slots.release()
+
+    def read_bounded(self, limit, *, allow_empty=False):
         lengths = self.headers.get_all('Content-Length', [])
         if self.headers.get('Transfer-Encoding') or len(lengths) != 1:
             raise ApiError(411, 'invalid_request', '需要明确的请求长度')
         try: length = int(lengths[0])
         except ValueError: raise ApiError(400, 'invalid_request', '请求长度无效')
-        if not 0 < length <= limit: raise ApiError(413, 'request_too_large', '请求超过大小限制')
+        if not (0 if allow_empty else 1) <= length <= limit: raise ApiError(413, 'request_too_large', '请求超过大小限制')
         raw = self.rfile.read(length)
         if len(raw) != length: raise ApiError(400, 'invalid_request', '请求不完整')
         return raw
@@ -568,6 +585,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.command == "GET" and path == ["v1", "files", "download"]:
                 self.send_file(required({"path": query.get("path", [None])[0]}, "path", 4096))
+                return
+            if (self.command == 'POST' and len(path) == 5 and path[:2] in (['v1', 'threads'], ['v1', 'projects'])
+                    and path[3:] == ['attachments', 'chunks']):
+                self.send_json(200, self.receive_image_chunk(connection['connection_id'], path, query))
                 return
             if self.command == "POST" and path == ["v1", "todos", "attachments"]:
                 if self.headers.get_content_type() != "application/octet-stream":

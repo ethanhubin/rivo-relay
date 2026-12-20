@@ -15,7 +15,7 @@ OPERATIONS = frozenset({
     'session.delete', 'session.settings', 'session.models', 'session.goal',
     'session.queue', 'session.queue.native', 'session.ownership', 'session.review', 'session.prediction',
     'session.plan', 'files.read', 'files.upload', 'files.browse',
-    'attachments.images', 'attachments.imageUpload', 'media.read', 'session.service_tier', 'session.permissions',
+    'attachments.images', 'attachments.imageUpload', 'attachments.imageResume', 'media.read', 'session.service_tier', 'session.permissions',
     'workspace.manage', 'interaction.respond',
     'todo.dispatch', 'sites.read', 'usage.reset',
 })
