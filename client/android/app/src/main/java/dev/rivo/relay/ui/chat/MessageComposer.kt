@@ -277,7 +277,7 @@ fun MessageComposer(
                             { onEditImage(image) }, { onRemoveImage(image) })
                     }
                     files.forEach { file ->
-                        ComposerAttachmentRow(file.string("name"), enabled, enabled && !preparing,
+                        ComposerAttachmentRow(if (file.string("type") == "localImage") "已上传图片" else file.string("name"), enabled, enabled && !preparing,
                             { onOpenFile(file) }, { onRemoveFile(file) },
                             Modifier.testTag("draft_file_" + file.string("name")))
                     }
@@ -354,7 +354,7 @@ fun MessageComposer(
                         Box {
                             ComposerToolButton({ attachmentsOpen = !attachmentsOpen }, enabled && attachmentsEnabled && !preparing && (capabilities.allows("attachments.images") || capabilities.allows("files.upload") || capabilities.allows("files.browse")),
                                 "添加附件", "add_attachment") { ComposerAddIcon() }
-                            AttachmentSourceMenu(attachmentsOpen, if (capabilities.allows("attachments.images")) 10 - images.size else 0, 16 - files.size,
+                            AttachmentSourceMenu(attachmentsOpen, if (capabilities.allows("attachments.images")) (capabilities.imageLimit - images.size - files.count { it.string("type") == "localImage" }).coerceAtLeast(0) else 0, 16 - files.count { it.string("type") != "localImage" },
                                 onDismiss = { attachmentsOpen = false },
                                 onCamera = launchCamera, onImage = onAddImage, onVideo = onAddVideo, onFile = onAddFile,
                                 onWorkspace = onAddWorkspaceFile, workspaceEnabled = capabilities.allows("files.browse"), uploadEnabled = capabilities.allows("files.upload"))

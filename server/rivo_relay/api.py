@@ -4,6 +4,8 @@ from contextlib import nullcontext
 from .read_budget import ReadStopped, read_budget
 
 import gzip
+import hashlib
+import io
 import secrets
 import select
 import socket
@@ -18,6 +20,7 @@ from .events import event_frames
 from .observability import error_code, event, request_id, request_trace, route_kind
 
 from .codex.files import MAX_TRANSFER_BYTES
+from .codex.image_inputs import MAX_IMAGE_BYTES, validate_image
 from .codex.native_download import byte_range
 from .speech import MAX_SPEECH_BYTES, MAX_CHUNK_BYTES
 from .media import MediaError
@@ -219,6 +222,18 @@ class Handler(BaseHTTPRequestHandler):
             if target_id is None:
                 return self.app.codex.upload_todo_attachment_stream(name, self.rfile, size)
             upload = self.app.codex.upload_project_attachment_stream if project else self.app.codex.upload_attachment_stream
+            if 'imageMime' in query:
+                self.app.require_capability('attachments.images')
+                self.app.require_capability('attachments.imageUpload')
+                if not 0 < size <= MAX_IMAGE_BYTES:
+                    raise ApiError(413, 'image_too_large', '单张图片最大支持 20 MiB')
+                raw = self.rfile.read(size)
+                if len(raw) != size:
+                    raise ApiError(400, 'incomplete_upload', '图片上传不完整')
+                name = validate_image(raw, query['imageMime'][0])
+                result = upload(target_id, name, io.BytesIO(raw), size)
+                return {'type': 'localImage', 'path': result['path'], 'size': size,
+                        'sha256': hashlib.sha256(raw).hexdigest()}
             return upload(target_id, name, self.rfile, size)
         finally:
             self.app.file_transfer_slots.release()

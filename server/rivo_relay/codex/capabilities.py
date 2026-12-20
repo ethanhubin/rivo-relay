@@ -6,7 +6,7 @@ SUPPORTED = frozenset({
     'session.interrupt', 'session.continue', 'session.steer', 'session.fork', 'session.pin',
     'session.archive', 'session.delete', 'session.settings', 'session.models', 'session.goal',
     'session.queue', 'session.ownership', 'session.review', 'session.prediction', 'session.plan',
-    'files.read', 'files.upload', 'files.browse', 'attachments.images', 'workspace.manage',
+    'files.read', 'files.upload', 'files.browse', 'attachments.images', 'attachments.imageUpload', 'workspace.manage',
     'interaction.respond', 'todo.dispatch', 'usage.reset', 'media.read',
     'session.service_tier', 'session.permissions',
 })

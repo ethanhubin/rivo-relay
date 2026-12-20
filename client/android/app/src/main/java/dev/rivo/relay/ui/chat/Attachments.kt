@@ -65,11 +65,15 @@ internal fun compressDraftBitmap(source: Bitmap): ByteArray {
     } finally { if (bitmap !== source) bitmap.recycle() }
 }
 
-internal fun nativeInputs(text: String, images: List<DraftImage>, references: List<JSONObject>): JSONArray = JSONArray().apply {
-    require(images.size <= 10 && images.all { it.bytes.size <= 20 * 1024 * 1024 } && images.sumOf { it.bytes.size.toLong() } <= 40L * 1024 * 1024) { "最多 10 张图片，单张 20 MiB，总计 40 MiB" }
+internal fun nativeInputs(text: String, images: List<DraftImage>, references: List<JSONObject>,
+                          stagedPaths: List<String>? = null): JSONArray = JSONArray().apply {
+    val limit = if (stagedPaths == null) 10 else 30
+    require(stagedPaths == null || stagedPaths.size == images.size)
+    require(images.size <= limit && images.all { it.bytes.size <= 20 * 1024 * 1024 } && images.sumOf { it.bytes.size.toLong() } <= 40L * 1024 * 1024) { "最多 $limit 张图片，单张 20 MiB，总计 40 MiB" }
     val prompt = text.takeIf(String::isNotBlank) ?: when { images.isNotEmpty() && references.isNotEmpty() -> "请分析附加的图片和文件。"; images.isNotEmpty() -> "请查看附加的图片。"; references.isNotEmpty() -> "请阅读附加的文件。"; else -> "" }
     if (prompt.isNotBlank()) put(JSONObject().put("type", "text").put("text", prompt).put("text_elements", JSONArray()))
-    images.forEach { put(it.input()) }
+    if (stagedPaths == null) images.forEach { put(it.input()) }
+    else stagedPaths.forEach { put(JSONObject().put("type", "localImage").put("path", it)) }
     references.forEach { put(it) }
 }
 
