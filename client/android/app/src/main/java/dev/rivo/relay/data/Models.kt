@@ -162,6 +162,8 @@ class NativeMessageIndex(messages: List<NativeMessage>) {
     internal val positions = messages.withIndex().associate { (index, message) -> (message.turnId to message.id) to index }
 }
 
+private val terminalStatuses = setOf("completed", "failed", "interrupted", "canceled", "cancelled", "declined")
+
 private class DeltaText(private val original: String) {
     private var builder: StringBuilder? = null
     private var codePoints = original.codePointCount(0, original.length)
@@ -194,6 +196,9 @@ fun SessionSnapshot.applyLiveDeltas(events: List<JSONObject>, index: NativeMessa
         val position = index.positions[identity] ?: return null
         val old = messages.getOrNull(position) ?: return null
         if (old.turnId != identity.first || old.id != identity.second || old.type != field.type) return null
+        // Late SSE chunks cannot extend a finalized item or a corrected terminal turn.
+        if (old.turnStatus in terminalStatuses || old.raw.optBoolean("relayCompleted") ||
+            old.raw.string("status") in terminalStatuses) continue
         val delta = params.opt("delta") as? String ?: return null
         val offsetValue = params.opt("relayOffset") as? Number ?: return null
         val offset = offsetValue.toLong()

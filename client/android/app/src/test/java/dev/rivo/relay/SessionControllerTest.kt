@@ -706,6 +706,49 @@ class SessionControllerTest {
         } finally { controller.close(); scope.cancel(); server.shutdown() }
     }
 
+    @Test fun slowReadKeepsStreamingAndReplaysOverlapWithoutAnotherGet() = runBlocking {
+        val server = MockWebServer()
+        val reads = AtomicInteger()
+        val stream = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val slow = AtomicBoolean(false)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.path!!.startsWith("/v1/events")) {
+                    val delta = """{"method":"item/agentMessage/delta","params":{"threadId":"t","turnId":"turn-current","itemId":"current","relayOffset":2,"delta":" there"}}"""
+                    val chunk = "event: native\ndata: $delta\n\n"
+                    return MockResponse().setHeader("Content-Type", "text/event-stream")
+                        .setBody(":" + " ".repeat(chunk.length - 3) + "\n\n" + chunk + ":".repeat(4096))
+                        .throttleBody(chunk.length.toLong(), 1, TimeUnit.SECONDS)
+                }
+                reads.incrementAndGet()
+                if (!slow.get()) return snapshot("t", "Hi")
+                stream.countDown()
+                release.await(5, TimeUnit.SECONDS)
+                return snapshot("t", "Hi th")
+            }
+        }
+        server.start()
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        val controller = SessionController(api(server), scope) { fail(it.message) }
+        try {
+            controller.open("t")
+            withTimeout(3000) { controller.state.first { it.snapshot?.name == "Hi" && !it.stale } }
+            delay(400) // Let the initial connected event settle before the delayed chunk.
+            slow.set(true)
+            controller.refresh()
+            await(stream)
+            val count = reads.get()
+            val live = withTimeout(3000) { controller.state.first { it.snapshot?.messages?.singleOrNull()?.text == "Hi there" } }
+            assertEquals("Hi", live.snapshot?.name)
+            release.countDown()
+            val confirmed = withTimeout(3000) { controller.state.first { it.snapshot?.name == "Hi th" } }
+            assertEquals("Hi there", confirmed.snapshot?.messages?.single()?.text)
+            delay(400)
+            assertEquals(count, reads.get())
+        } finally { stream.countDown(); release.countDown(); controller.close(); scope.cancel(); server.shutdown() }
+    }
+
     @Test fun liveOutputUpdatesWithoutAnotherHistoryRequest() = runBlocking {
         val server = MockWebServer()
         val reads = AtomicInteger()

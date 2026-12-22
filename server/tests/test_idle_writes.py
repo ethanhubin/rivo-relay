@@ -39,11 +39,16 @@ class ReadinessWriteTests(unittest.TestCase):
     def test_write_failure_is_retried_without_waiting_five_seconds(self):
         publisher = ReadinessPublisher('/unused', 'generation')
         with patch('rivo_relay.gateway.update_status.time.monotonic', return_value=0), \
-                patch('rivo_relay.gateway.update_status.write_ready', side_effect=[OSError(), None]) as write:
-            with self.assertRaises(OSError):
-                publisher.publish(True)
+                patch('rivo_relay.gateway.update_status.write_ready',
+                      side_effect=[None, OSError(28, 'disk full'), OSError(28, 'disk full'), None]) as write, \
+                patch('rivo_relay.observability.event') as event:
             publisher.publish(True)
-            self.assertEqual(2, write.call_count)
+            publisher.publish(False)
+            publisher.publish(False)
+            publisher.publish(True)
+            publisher.publish(True)
+            self.assertEqual(4, write.call_count)
+            event.assert_called_once_with('gateway_readiness_write_failed', error='OSError', errno=28)
 
 
 class ObservationWriteTests(unittest.TestCase):

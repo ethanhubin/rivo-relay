@@ -82,7 +82,7 @@ class SessionController(private val api: RelayApi, private val scope: CoroutineS
         }
         val signals = Channel<Unit>(Channel.CONFLATED); updates = signals
         activeJob = scope.launch {
-            var reading = false
+            var inFlight: InFlightDeltas? = null
             val headCache = SessionHeadCache()
             var cachedHistoryEpoch = historyEpoch
             val pendingDeltas = mutableListOf<org.json.JSONObject>()
@@ -95,7 +95,13 @@ class SessionController(private val api: RelayApi, private val scope: CoroutineS
                 val batch = pendingDeltas.toList(); pendingDeltas.clear()
                 val current = mutable.value
                 val snapshot = current.snapshot
-                if (reading || current.stale || snapshot == null) { signals.trySend(Unit); return@withLock }
+                // Keep confirmed UI streaming while a large head is in transit.
+                // The same chunks are checked against that head before publication.
+                inFlight?.record(batch)
+                if (current.stale || snapshot == null) {
+                    if (inFlight == null) signals.trySend(Unit)
+                    return@withLock
+                }
                 val capturedControl = controlEpoch
                 val capturedHistory = historyEpoch
                 val updated = withContext(Dispatchers.Default) {
@@ -207,7 +213,8 @@ class SessionController(private val api: RelayApi, private val scope: CoroutineS
                     }
                 }
                 try {
-                    reading = true
+                    val replay = InFlightDeltas()
+                    deltaLock.withLock { inFlight = replay }
                     val response = supervisorScope {
                         val read = async {
                             // Keep control confirmation and live refresh independent of old context.
@@ -227,13 +234,18 @@ class SessionController(private val api: RelayApi, private val scope: CoroutineS
                     if ((System.nanoTime() - readStarted) / 1_000_000 >= readTimeoutMillis)
                         throw ApiException(408, "control_timeout", "会话同步超时，等待重新确认操作权限")
                     if (requestControlEpoch != controlEpoch) { signals.trySend(Unit); continue }
-                    if (isCurrent(id, targetGeneration) && requestHistoryEpoch == historyEpoch) {
+                    deltaLock.withLock {
+                        if (!isCurrent(id, targetGeneration) || requestHistoryEpoch != historyEpoch ||
+                            requestControlEpoch != controlEpoch) return@withLock
                         cachedRead?.cancel()
                         val previous = mutable.value
                         val revisionChanged = head.historyReady && head.nativeRevision != null &&
                             previous.snapshot?.nativeRevision != head.nativeRevision
                         val restoreTarget = if (revisionChanged) historyDepthTarget ?: previous.snapshot?.takeIf { previous.earlierLoaded } else null
-                        val snapshot = head
+                        val snapshot = withContext(Dispatchers.Default) { replay.replay(head) } ?: run {
+                            signals.trySend(Unit)
+                            head
+                        }
                         val keepEarlier = previous.earlierLoaded && (snapshot.nativeRevision == null || snapshot.nativeRevision == previous.snapshot?.nativeRevision)
                         val projected = withContext(Dispatchers.Default) {
                             when {
@@ -249,9 +261,9 @@ class SessionController(private val api: RelayApi, private val scope: CoroutineS
                             }
                         }
                         if (!isCurrent(id, targetGeneration) || requestControlEpoch != controlEpoch || requestHistoryEpoch != historyEpoch ||
-                            mutable.value.snapshot !== previous.snapshot) { signals.trySend(Unit); continue }
+                            mutable.value.snapshot !== previous.snapshot) { signals.trySend(Unit); return@withLock }
                         slowRead.cancel()
-                        reading = false
+                        inFlight = null
                         if (revisionChanged) invalidateHistory()
                         headCache.remember(resolved)
                         cachedHistoryEpoch = historyEpoch
@@ -290,7 +302,7 @@ class SessionController(private val api: RelayApi, private val scope: CoroutineS
                         } else if (requestHistoryEpoch == historyEpoch) mutable.update { it.transition(SessionSyncEvent.ReadFailed(message(e))) }
                     }
                 }
-                finally { slowRead.cancel(); reading = false }
+                finally { slowRead.cancel(); inFlight = null }
                 delay(180)
             }
         }
