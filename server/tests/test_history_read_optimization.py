@@ -1,4 +1,6 @@
 """Read optimization contracts use only disposable homes and in-memory RPCs."""
+from concurrent.futures import ThreadPoolExecutor
+import threading
 import copy
 import gc
 import json
@@ -62,6 +64,76 @@ class IncrementalJournalTests(unittest.TestCase):
         self.assertNotIn('private body', json.dumps(result))
         self.assertEqual(len(self.records) + 1, result['scan']['records'])
 
+    def test_overlapping_detail_and_activity_decode_once_but_recheck_writer(self):
+        barrier = threading.Barrier(2, timeout=5)
+        lock = threading.Lock()
+
+        class Scan:
+            known = None
+
+            @property
+            def lock(self):
+                barrier.wait()
+                return lock
+
+        with patch.object(native_history_host, 'verify_runtime', return_value=self.home), \
+                patch.object(native_history_host, '_ConcurrentScan', Scan), \
+                patch.object(native_history_host, 'writer_busy', side_effect=[True, False]) as busy, \
+                patch.object(native_history_host, '_rollout_reader', wraps=native_history_host._rollout_reader) as read:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                detail = executor.submit(dispatch, {'runtime': {}, 'operation': 'inspect', 'threadId': THREAD})
+                activity = dispatch({'runtime': {}, 'operation': 'activity', 'threadIds': [THREAD]})
+            first, second = detail.result(), activity['inspections'][THREAD]
+            self.assertEqual(first['historyEpoch'], second['historyEpoch'])
+            self.assertNotEqual(first['writerBusy'], second['writerBusy'])
+            self.assertEqual(1, read.call_count)
+            self.assertEqual(2, busy.call_count)
+
+    def test_cold_scan_catches_up_only_after_stable_full_digest(self):
+        for rewrite in (False, True):
+            with self.subTest(rewrite=rewrite):
+                self.write()
+                loads = json.loads
+                def append_while_decoding(line):
+                    record = loads(line)
+                    if record['type'] == 'response_item' and record['payload']['index'] == 150:
+                        if rewrite:
+                            data = self.path.read_bytes()
+                            with self.path.open('r+b') as stream:
+                                stream.seek(data.index(b'private body'))
+                                stream.write(b'changed body')
+                        self.append()
+                    return record
+
+                with patch.object(native_history_host.json, 'loads', side_effect=append_while_decoding):
+                    result = inspect_journal(self.home, THREAD, confirm_growth=True)
+                self.assertEqual(rewrite, result['changing'])
+                if not rewrite:
+                    self.assertEqual('completed', result['journal']['status'])
+                    self.assertEqual(inspect_journal(self.home, THREAD), result)
+
+    def test_racing_append_retains_only_verified_prefix_across_catalog_walk(self):
+        journal = NativeJournal(FakeNative(), NativeHistoryAdapter())
+        key = ('generation', THREAD)
+        known = inspect_journal(self.home, THREAD)
+        journal._remember(key, known)
+        journal._remember(key, {'available': True, 'changing': True, 'journal': None})
+        self.append()
+        with patch.object(native_history_host.json, 'loads', wraps=json.loads) as decode:
+            result = inspect_journal(self.home, THREAD, journal._inspections[key])
+        self.assertEqual(1, decode.call_count)
+        self.assertEqual('completed', result['journal']['status'])
+        big = {**result, 'scan': {'offset': 100 * 1024 * 1024}}
+        journal._remember(key, big)
+        for index in range(200):
+            journal._remember(('generation', index), result)
+        self.assertIn(key, journal._inspections)
+        self.assertEqual(128, len(journal._inspections))
+        for index in range(200):
+            journal._remember(('generation', index), big)
+        self.assertNotIn(key, journal._inspections)
+        self.assertEqual(128, len(journal._inspections))
+
     def test_inspection_can_exceed_repair_budget(self):
         from rivo_relay.codex.native_reprojection import MAX_ROLLOUT_BYTES
         self.assertGreater(native_history_host.MAX_INSPECTION_BYTES, MAX_ROLLOUT_BYTES)
@@ -92,7 +164,7 @@ class IncrementalJournalTests(unittest.TestCase):
         compressed.write_bytes(b'compressed')
         self.path.unlink()
         with patch.object(native_history_host, '_rollout_reader', decoded), patch.object(
-                native_history_host, 'MAX_INSPECTION_BYTES', len(raw) - 1):
+                native_history_host, 'MAX_COMPRESSED_INSPECTION_BYTES', len(raw) - 1):
             with self.assertRaisesRegex(NativeHistoryReprojectionError, '大小限制'):
                 inspect_journal(self.home, THREAD)
 

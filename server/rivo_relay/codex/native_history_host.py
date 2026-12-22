@@ -15,6 +15,8 @@ import re
 import sqlite3
 import subprocess
 import sys
+import threading
+from weakref import WeakValueDictionary
 
 from . import native_history_support as locks
 from .native_reprojection import (NativeHistoryReprojector, NativeHistoryReprojectionError,
@@ -24,7 +26,10 @@ from .native_reprojection import (NativeHistoryReprojector, NativeHistoryReproje
 # Inspection streams one bounded record at a time; unlike reprojection it does
 # not copy/materialize the entire journal. Long tool-heavy sessions can exceed
 # the 256 MiB repair budget while their official projection is already current.
-MAX_INSPECTION_BYTES = 1024 * 1024 * 1024
+MAX_INSPECTION_BYTES = 4 * 1024 * 1024 * 1024
+# Compressed streams cannot resume at a verified byte offset. Keep their
+# original expansion budget independent of the larger plain-file limit.
+MAX_COMPRESSED_INSPECTION_BYTES = 1024 * 1024 * 1024
 
 
 def _inside(path, root):
@@ -176,13 +181,14 @@ def _prefix_digest(stream, length):
     return digest
 
 
-def inspect_journal(home, thread_id, known=None):
+def inspect_journal(home, thread_id, known=None, *, confirm_growth=False):
     storage = thread_storage(home, thread_id)
     if storage is None:
         return {'available': False, 'journal': None, 'writerBusy': writer_busy(home, thread_id)}
     path, history_mode, cwd = storage
     before = _path_stat(path)
-    if before.st_size > MAX_INSPECTION_BYTES:
+    budget = min(MAX_INSPECTION_BYTES, MAX_COMPRESSED_INSPECTION_BYTES) if path.suffix == '.zst' else MAX_INSPECTION_BYTES
+    if before.st_size > budget:
         raise NativeHistoryReprojectionError('Codex 历史超过本次安全检查大小限制')
     fingerprint = _fingerprint(before)
     known = known if isinstance(known, dict) and not known.get('changing') else {}
@@ -225,7 +231,7 @@ def inspect_journal(home, thread_id, known=None):
                 break
             total += len(line); record_count += 1
             digest.update(line)
-            if len(line) > MAX_RECORD_BYTES or total > MAX_INSPECTION_BYTES or record_count > MAX_RECORDS:
+            if len(line) > MAX_RECORD_BYTES or total > budget or record_count > MAX_RECORDS:
                 raise NativeHistoryReprojectionError('Codex 历史记录超过安全检查大小限制')
             if not line.endswith(b'\n'):
                 partial = True
@@ -260,6 +266,18 @@ def inspect_journal(home, thread_id, known=None):
     if not record_count:
         raise NativeHistoryReprojectionError('Codex 原生历史缺少 session_meta')
     changed = fingerprint != _fingerprint(after)
+    # A cold scan can take seconds while a writer appends. If we reached a
+    # complete new EOF, verify the exact decoded bytes once against the now
+    # stable file. Never loop, trust only a suffix, or use this during repair.
+    if (confirm_growth and changed and not incremental and not partial and path.suffix != '.zst'
+            and fingerprint[:2] == _fingerprint(after)[:2] and before.st_size < total == after.st_size):
+        candidate = _fingerprint(after)
+        with path.open('rb') as stream:
+            if (_fingerprint(os.fstat(stream.fileno())) == candidate
+                    and _prefix_digest(stream, total).digest() == digest.digest()
+                    and _fingerprint(_path_stat(path)) == candidate):
+                fingerprint = candidate
+                changed = False
     if not incremental:
         # Concurrent cold readers of the same immutable bytes get one epoch;
         # replacement, truncation or same-inode mutation still changes it.
@@ -293,8 +311,37 @@ def writer_busy(home, thread_id):
         os.close(descriptor)
 
 
+class _ConcurrentScan:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.known = None
+
+
+_scans = WeakValueDictionary()
+_scans_lock = threading.Lock()
+
+
+def _shared_inspection(home, thread_id, generation, known):
+    """Share decoding between overlapping activity, list and detail reads.
+
+    Only concurrent callers hold the scan alive. A follower still resolves the
+    file, checks its fingerprint and probes the real lock. Repair bypasses this.
+    """
+    key = (home, thread_id, generation)
+    with _scans_lock:
+        scan = _scans.get(key)
+        if scan is None:
+            scan = _scans[key] = _ConcurrentScan()
+    with scan.lock:
+        result = inspect_journal(home, thread_id, scan.known or known, confirm_growth=True)
+        if result.get('available') and not result.get('changing'):
+            scan.known = result
+        return result
+
+
 def dispatch(request):
     home = verify_runtime(request['runtime'])
+    generation = request['runtime'].get('generation')
     if request['operation'] == 'activity':
         states, inspections = {}, {}
         known = request.get('known') or {}
@@ -306,7 +353,7 @@ def dispatch(request):
                 # invent an idle state or weaken the normal history inspection.
                 if request.get('runningOnly') is True and not writer_busy(home, thread_id):
                     continue
-                inspected = inspect_journal(home, thread_id, known.get(thread_id))
+                inspected = _shared_inspection(home, thread_id, generation, known.get(thread_id))
             except (OSError, NativeHistoryReprojectionError):
                 # One missing/corrupt rollout must not discard healthy siblings.
                 # An unavailable result also evicts this thread's cached watermark.
@@ -324,12 +371,13 @@ def dispatch(request):
         verify_runtime(request['runtime'])
         return {'states': states, 'inspections': inspections}
     thread_id = request['threadId']
-    before = inspect_journal(home, thread_id, request.get('known') if request['operation'] == 'inspect' else None)
     if request['operation'] == 'inspect':
+        result = _shared_inspection(home, thread_id, generation, request.get('known'))
         verify_runtime(request['runtime'])
-        return before
+        return result
     if request['operation'] != 'repair':
         raise NativeHistoryReprojectionError('未知的原生历史操作')
+    before = inspect_journal(home, thread_id)
     if before['writerBusy'] or before.get('changing'):
         return {**before, 'reprojected': False}
     if not before['available']:

@@ -132,10 +132,27 @@ class NativeJournal:
                 self._inspections[key] = {field: result.get(field) for field in
                     ('fingerprint', 'journal', 'changing', 'scan', 'historyEpoch')}
                 self._inspections.move_to_end(key)
-                while len(self._inspections) > 128:
-                    self._inspections.popitem(last=False)
-            else:
+                # A catalog walk can touch hundreds of tiny sessions between
+                # two detail reads. Protect up to 16 costly scans within the
+                # existing bound, never keeping their bodies or writer locks.
+                if len(self._inspections) > 128:
+                    small = None
+                    large = 0
+                    for candidate, value in self._inspections.items():
+                        if (value.get('scan') or {}).get('offset', 0) >= 64 * 1024 * 1024:
+                            large += 1
+                            if large > 16:
+                                break
+                        elif small is None:
+                            small = candidate
+                    if large > 16:
+                        self._inspections.popitem(last=False)
+                    else:
+                        self._inspections.pop(small)
+            elif not result.get('available'):
                 self._inspections.pop(key, None)
+            # On a racing append keep only the last stable checkpoint. The
+            # next read must verify its full prefix before using it again.
 
     def cached_host(self, thread_id):
         binder = getattr(self._connection, 'history_host_connection', None)

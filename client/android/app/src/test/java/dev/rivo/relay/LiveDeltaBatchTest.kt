@@ -1,6 +1,7 @@
 package dev.rivo.relay
 
 import dev.rivo.relay.data.*
+import dev.rivo.relay.codex.InFlightDeltas
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -39,6 +40,27 @@ class LiveDeltaBatchTest {
         assertSame(original.messages[1], result.messages[1])
         assertEquals("😀", original.messages.first().raw.string("text"))
         assertSame(result, result.applyLiveDeltas(events))
+    }
+
+    @Test fun slowHeadReplayIsBoundedAndRespectsFinalCorrections() {
+        val original = snapshot("""[{"id":"a","type":"agentMessage","text":"a"}]""")
+        val delta = event("item/agentMessage/delta", "a", 1, "b")
+        val buffer = InFlightDeltas()
+        buffer.record(listOf(delta))
+        val updated = buffer.replay(original)!!
+        assertSame(updated, buffer.replay(updated))
+        val completed = snapshot("""[{"id":"a","type":"agentMessage","text":"a","relayCompleted":true}]""")
+        assertSame(completed, buffer.replay(completed))
+        val terminal = original.copy(messages = original.messages.map { it.copy(turnStatus = "completed") })
+        assertSame(terminal, buffer.replay(terminal))
+        buffer.record(List(512) { delta })
+        assertNull(buffer.replay(original))
+        val oversized = InFlightDeltas()
+        oversized.record(listOf(event("item/agentMessage/delta", "a", 1, "z".repeat(262145))))
+        assertNull(oversized.replay(original))
+        val gap = InFlightDeltas()
+        gap.record(listOf(event("item/agentMessage/delta", "a", 3, "z")))
+        assertNull(gap.replay(original))
     }
 
     @Test fun invalidChunkRejectsEntireBatchWithoutMutatingBaseline() {
