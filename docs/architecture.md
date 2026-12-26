@@ -128,7 +128,7 @@ Desktop bridge 共享 Desktop 已初始化的 `AppServerConnection`，不是启�
 
 返回两个用途不同的 revision：
 
-- `nativeRevision` 是分页有效性标识：包含连接/修复 generation、日志结构 epoch 和最近两轮结构。执行中的正文追加不使旧分页 cursor 失效；新增/删除 item、轮次终态、回滚、历史重写、修复或连接变化仍会改变它。终态内容的纠正也参与校验。
+- `nativeRevision` 是分页有效性标识：包含连接/修复 generation、日志结构 epoch 和最近两轮结构。`view=current` 使用独立的单轮版本，翻页也校验同一轮。执行中追加正文或工具条目保留旧分页 cursor。轮次变化、轮次终态、回滚、历史重写、修复或连接变化会改变版本。终态内容的纠正也参与校验。
 - `nativeHeadRevision` 包含最近 head 的实际内容，用于区分实时内容变化。它不能替代分页校验用的 revision。
 
 更早页面携带预期 `nativeRevision`；不匹配或正在收敛时拒绝混合。Android 先发布新的可信 head 和控制状态，再独立恢复之前已展开的历史深度。历史补页只合并历史，不能覆盖后来更新的审批、writer 控制或实时状态；所有结果还要通过页面 generation、history/control epoch 和快照身份检查。

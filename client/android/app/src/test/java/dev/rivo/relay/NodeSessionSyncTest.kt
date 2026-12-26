@@ -1,6 +1,7 @@
 package dev.rivo.relay
 
 import dev.rivo.relay.codex.NodeSessionSync
+import dev.rivo.relay.codex.SessionView
 import dev.rivo.relay.data.RelayApi
 import dev.rivo.relay.data.string
 import kotlinx.coroutines.*
@@ -112,6 +113,34 @@ class NodeSessionSyncTest {
             assertEquals(2, requests.size)
             assertEquals("before-disconnect", requests[1].getHeader("Last-Event-ID"))
         } finally { scope.cancel(); server.shutdown() }
+    }
+
+    @Test fun concurrentNotificationAndCurrentReadsHaveIndependentPayloads() = runBlocking {
+        val server = MockWebServer()
+        val pending = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val view = request.requestUrl!!.queryParameter("view")
+                if (view == "notifications") { pending.countDown(); release.await(5, TimeUnit.SECONDS) }
+                val token = request.requestUrl!!.queryParameter("knownItemPrefix")
+                return MockResponse().setBody("""{"view":"$view","prefix":"$token"}""")
+            }
+        }
+        server.start()
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        try {
+            val sync = NodeSessionSync(api(server), scope)
+            val alerts = async { sync.read("t", limit = 2, view = SessionView.NOTIFICATIONS) }
+            await(pending)
+            val head = withTimeout(3000) {
+                sync.read("t", limit = 2, view = SessionView.CURRENT, knownItemPrefix = "31.token")
+            }
+            assertEquals("current", head.string("view"))
+            assertEquals("31.token", head.string("prefix"))
+            release.countDown()
+            assertEquals("notifications", alerts.await().string("view"))
+        } finally { release.countDown(); scope.cancel(); server.shutdown() }
     }
 
     @Test fun concurrentReadersShareOnlyInFlightResponseAndOneCancellationDoesNotCancelAnother() = runBlocking {

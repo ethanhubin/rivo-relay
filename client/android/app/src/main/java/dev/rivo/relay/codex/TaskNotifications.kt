@@ -231,11 +231,12 @@ class TaskNotifications(private val context: Context, private val api: RelayApi,
                 val requireFresh = terminalRead || historyCheck
                 if (historyCheck) { watch.needsHistoryCheck = false; watch.lastHistoryCheckNanos = readStarted }
                 try { observe(id, withTimeout(JSON_READ_TIMEOUT_MILLIS) {
-                    val limit = if (historyCheck) 30 else 2
-                    val head = sync?.read(id, freshAfterNanos = readStarted.takeIf { requireFresh }, limit = limit)
-                        ?: api.call("/v1/threads/${encoded(id)}?limit=$limit")
+                    val limit = if (historyCheck && !terminalRead) 30 else 2
+                    val head = sync?.read(id, freshAfterNanos = readStarted.takeIf { requireFresh }, limit = limit,
+                        view = SessionView.NOTIFICATIONS)
+                        ?: api.call("/v1/threads/${encoded(id)}?limit=$limit&view=notifications", background = true)
                     if (historyCheck) fillObservedTurns(head, tracker.unresolvedTurns) { cursor, revision ->
-                        api.call("/v1/threads/${encoded(id)}/history?cursor=${encoded(cursor)}&limit=10&nativeRevision=${encoded(revision)}", background = true)
+                        api.call("/v1/threads/${encoded(id)}/history?cursor=${encoded(cursor)}&limit=10&view=notifications&nativeRevision=${encoded(revision)}", background = true)
                     } else head
                 }, freshAfterNanos = if (requireFresh) readStarted else Long.MIN_VALUE) }
                 catch (e: Exception) {

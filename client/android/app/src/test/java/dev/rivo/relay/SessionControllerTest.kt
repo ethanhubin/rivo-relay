@@ -36,6 +36,51 @@ class SessionControllerTest {
         MockResponse().setHeader("Content-Type", "application/json").setBody(JSONObject("""{"thread":{"id":"t","name":"$name","turns":[{"id":"turn-$item","items":[{"id":"$item","type":"agentMessage","text":"$name"}]}]},"requests":[],"settings":{},"status":"idle"}""")
             .put("nativeRevision", revision).put("nextCursor", cursor ?: JSONObject.NULL).put("readOnly", readOnly).toString())
 
+    @Test fun currentHeadLimitsAutomaticPagesAndKeepsExplicitScroll() = runBlocking {
+        for (running in listOf(true, false)) {
+            val server = MockWebServer()
+            val reads = Collections.synchronizedList(mutableListOf<RecordedRequest>())
+            val revision = AtomicInteger(1)
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.path!!.startsWith("/v1/events")) return MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
+                    reads += request
+                    val index = reads.size
+                    val body = JSONObject("""{"thread":{"id":"t","turns":[{"id":"turn-$index","items":[{"id":"$index","type":"agentMessage","text":"message"}]}]},"historyView":"current","nativeRevision":"r${revision.get()}","nextCursor":"page-$index","changes":[{"turnId":"turn-$index"}]}""")
+                    return MockResponse().setBody(body.put("status", if (running) "running" else "idle").toString())
+                }
+            }
+            server.start()
+            val scope = CoroutineScope(coroutineContext + SupervisorJob())
+            val controller = SessionController(api(server), scope) { fail(it.message) }
+            try {
+                controller.open("t")
+                withTimeout(3000) { controller.state.first { it.snapshot != null && !it.stale } }
+                controller.ensureVisibleHistory()
+                if (!running) {
+                    withTimeout(3000) { controller.state.first { it.earlierLoaded } }
+                    assertEquals("1", reads.last().requestUrl!!.queryParameter("limit"))
+                    controller.ensureVisibleHistory()
+                }
+                assertFalse(controller.state.value.loadingEarlier)
+                controller.loadEarlier()
+                val count = if (running) 2 else 3
+                val state = withTimeout(3000) { controller.state.first { it.snapshot?.messages?.size == count } }
+                assertEquals(count, state.snapshot!!.changes.size)
+                assertTrue(reads.all { it.requestUrl!!.queryParameter("view") == "current" })
+                assertEquals("2", reads.last().requestUrl!!.queryParameter("limit"))
+                assertEquals("r1", reads.last().requestUrl!!.queryParameter("nativeRevision"))
+                revision.incrementAndGet()
+                controller.open("t")
+                val reopened = withTimeout(3000) { controller.state.first { it.snapshot?.nativeRevision == "r2" && !it.stale } }
+                assertFalse(reopened.loadingEarlier)
+                assertFalse(reopened.earlierLoaded)
+                assertEquals(1, reopened.snapshot!!.messages.size)
+                assertEquals(count + 1, reads.size)
+            } finally { controller.close(); scope.cancel(); server.shutdown() }
+        }
+    }
+
     @Test fun twoTurnHeadFillsViewportAndUnchangedRefreshKeepsEarlierHistory() = runBlocking {
         for (shared in listOf(false, true)) {
             val server = MockWebServer()

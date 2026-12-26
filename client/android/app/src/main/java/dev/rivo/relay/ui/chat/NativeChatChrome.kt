@@ -157,7 +157,7 @@ internal fun NativeChatHeader(state: SessionState, usage: CodexUsage?, onBack: (
                         snapshot == null -> null
                         else -> true
                     }, Modifier.testTag("conversation_connection_status"))
-                    Text(listOfNotNull(configuration, status).joinToString(" · "), Modifier.weight(1f, fill = false).testTag("conversation_configuration"),
+                    Text(listOfNotNull(status, configuration).joinToString(" · "), Modifier.weight(1f, fill = false).testTag("conversation_configuration"),
                         style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }

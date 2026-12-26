@@ -2,7 +2,7 @@
 
 import re
 
-from ..client_projection import client_history, client_session
+from ..client_projection import client_history, client_session, notification_view
 from .common import ApiError, required, permission_options, native_input
 
 
@@ -55,14 +55,21 @@ def route(handler, path, query, body, connection):
             options = {'native_revision': query['nativeRevision'][0]} if query.get('nativeRevision') else {}
             limit = int(query.get("limit", ["8"])[0])
             cursor = query.get("cursor", [None])[0]
+            if query.get('view') == ['current'] and getattr(codex, 'supports_current_view', False) is True:
+                options['current_view'] = True
             result = sessions.read(thread_id, cursor=cursor, limit=limit, **options)
+            if query.get('view') == ['notifications']:
+                return notification_view(result)
             compact_images = handler.observe_history_media(result.get('thread'))
             return client_session(result, known_head_revision=query.get("knownHeadRevision", [None])[0],
+                                  known_item_prefix=query.get("knownItemPrefix", [None])[0],
                                   limit=limit, cursor=cursor, compact_images=compact_images)
         if len(path) == 4 and path[3] == "history" and method == "GET":
             options = {'native_revision': query['nativeRevision'][0]} if query.get('nativeRevision') else {}
             result = sessions.history(thread_id, cursor=query.get("cursor", [None])[0],
                                    limit=int(query.get("limit", ["30"])[0]), **options)
+            if query.get('view') == ['notifications']:
+                return notification_view(result)
             compact_images = handler.observe_history_media({'id': thread_id, **result})
             projected = client_history({'threadId': thread_id, **result}, compact_images=compact_images)
             if 'threadId' not in result:

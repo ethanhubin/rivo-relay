@@ -42,12 +42,59 @@ def client_history(payload: dict, *, compact_images=False) -> dict:
     return result
 
 
-def client_session(payload: dict, *, known_head_revision=None, limit=2, cursor=None, compact_images=False) -> dict:
-    """Omit only an explicitly acknowledged two-turn head, never fresh control.
+def notification_view(payload: dict) -> dict:
+    """Task observers need identities and outcomes, including on catch-up pages."""
+    def fields(source, *names):
+        return {name: source[name] for name in names if name in source}
 
-    nativeHeadRevision hashes the complete last two turns and native epochs.
-    It cannot validate a larger page. No response cache or TTL is involved.
+    result = fields(payload, "nativeRevision", "nativeSync", "nextCursor")
+    thread = payload.get("thread")
+    turns = [fields(turn, "id", "status") for turn in (thread or payload).get("turns", [])]
+    if thread is None:
+        return {**result, "turns": turns}
+    result.update(fields(payload, "activity", "status", "activeTurnId"))
+    result["thread"] = {**fields(thread, "id", "name", "preview"), "turns": turns}
+    result["requests"] = [fields(request, "key") for request in payload.get("requests", [])]
+    result["queue"] = [fields(task, "status") for task in payload.get("queue", [])]
+    if isinstance(payload.get("goal"), dict):
+        result["goal"] = fields(payload["goal"], "createdAt", "status", "updatedAt")
+    return result
+
+
+def _current_items(result, known_prefix):
+    """Reuse only an acknowledged prefix of this exact projected turn.
+
+    Always send the last item, which may still be streaming. Hash after media
+    and command projection so the token covers exactly what the app retained.
     """
+    sync = result.get("nativeSync", {})
+    thread = result["thread"]
+    turns = thread.get("turns", [])
+    if (len(turns) != 1 or not result.get("nativeRevision")
+            or not (sync.get("state") == "ready" or sync.get("historyReady") is True)):
+        return
+    turn = turns[0]
+    items = turn.get("items")
+    if not isinstance(items, list) or len(items) < 32:
+        return
+
+    def token(count):
+        data = [thread.get("id"), result["nativeRevision"], turn["id"], turn["status"], items[:count]]
+        encoded = json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
+        return f"{count}." + hashlib.sha256(encoded).hexdigest()
+
+    count = len(items) - 1
+    result["itemPrefix"] = token(count)
+    if known_prefix and re.fullmatch(r"[1-9][0-9]{0,7}\.[0-9a-f]{64}", known_prefix):
+        previous = int(known_prefix.split(".")[0])
+        if previous <= count and known_prefix == (result["itemPrefix"] if previous == count else token(previous)):
+            result["reusedItemPrefix"] = known_prefix
+            turn["items"] = items[previous:]
+
+
+def client_session(payload: dict, *, known_head_revision=None, known_item_prefix=None,
+                   limit=2, cursor=None, compact_images=False) -> dict:
+    """Omit only acknowledged history, always supply fresh control."""
     if (limit == 2 and cursor is None and known_head_revision
             and known_head_revision == payload.get("nativeHeadRevision")
             and payload.get("nativeSync", {}).get("state") == "ready"
@@ -55,7 +102,10 @@ def client_session(payload: dict, *, known_head_revision=None, limit=2, cursor=N
             and len(payload["thread"]["turns"]) <= 2):
         return {**payload, "historyUnchanged": True,
                 "thread": {key: value for key, value in payload["thread"].items() if key != "turns"}}
-    return client_history(payload, compact_images=compact_images)
+    result = client_history(payload, compact_images=compact_images)
+    if result.get("historyView") == "current" and cursor is None:
+        _current_items(result, known_item_prefix)
+    return result
 
 
 def client_event(event: dict, *, compact_images=False) -> dict | None:

@@ -9,7 +9,7 @@ data class SessionState(
     val snapshot: SessionSnapshot? = null,
     val synchronization: SessionSynchronization = SessionSynchronization.confirmed(),
     val historyCursor: String? = null, val loadingEarlier: Boolean = false, val earlierLoaded: Boolean = false,
-    val historyError: String? = null,
+    val historyError: String? = null, val historyRequested: Boolean = false,
     val pendingMessages: List<PendingNativeMessage> = emptyList(), val overlayRevision: Long = 0L,
     val lastConfirmedControl: SessionControl? = null, val mediaValidationEpoch: Long = 0,
 ) {
@@ -81,7 +81,12 @@ data class SessionSynchronization private constructor(
 fun SessionState.syncStatusLabel(): String? = when {
     offline -> if (snapshot != null) "离线缓存" else "连接中断"
     readError != null -> "同步失败，正在重试"
-    loading || stale -> "同步中"
+    loading || stale -> when {
+        synchronization.read !in setOf(SessionRead.OPENING, SessionRead.SLOW) -> "同步中"
+        activityStatus == "running" -> "执行中 · 同步中"
+        activityStatus == "waiting" -> "等待回应 · 同步中"
+        else -> "同步中"
+    }
     activityStatus == "running" -> "执行中"
     activityStatus == "waiting" -> "等待回应"
     activityStatus == "unknown" -> "运行状态待核验"

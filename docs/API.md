@@ -58,8 +58,8 @@ Relay 通过 HTTP 连接选定节点上的原生运行时，沿用该运行时�
 | `POST /v1/threads` | `{submissionId,projectId,worktreeRef?}` | 提交记录；接受时 `{threadId}` |
 | `POST /v1/threads/{id}/fork` | `{submissionId,lastTurnId,worktreeRef?}` | 分叉到指定已结束轮次（包含），返回提交记录及 `{threadId}`；不指定工作树时沿用来源 cwd |
 | `GET /v1/threads/{id}/fork-context` | — | 来源 `projectId`、`cwd` 和 Git 来源选项 |
-| `GET /v1/threads/{threadId}` | 可选 `cursor`、`limit`（默认 30，钳制到 1–100） | `{thread,requests,settings,activeTurnId,status,readOnly,nextCursor,backwardsCursor,queue,plan,tokenUsage,changes,turnSettings}`；`thread.turns` 是本页原生 turns |
-| `GET /v1/threads/{threadId}/history` | 同上 | `{turns,nextCursor,backwardsCursor}` |
+| `GET /v1/threads/{threadId}` | 可选 `cursor`、`limit`（默认 8）、`nativeRevision`、`view` | `{thread,requests,settings,activeTurnId,status,readOnly,nextCursor,backwardsCursor,queue,plan,tokenUsage,changes,turnSettings}`；`thread.turns` 是本页原生 turns |
+| `GET /v1/threads/{threadId}/history` | `cursor`、`limit`（默认 30）、`nativeRevision`、`view=notifications` | `{turns,nextCursor,backwardsCursor}` |
 | `POST /v1/threads/{threadId}/turns` | `{submissionId,text,model?,effort?,mode?,serviceTier?,requireGoalSupport?}`，或用 `input` 数组 | 提交记录；接受时返回下述中立输入回执；选项须由后端能力允许 |
 | `POST /v1/threads/{threadId}/settings` | `{submissionId,model?,effort?,serviceTier?}` | 更新原生 thread settings；至少一个设置；`serviceTier` 为 `default` / `priority`；不改审批和权限 |
 | `POST /v1/threads/{threadId}/steer` | `{submissionId,expectedTurnId,text}`，或用 `input` 数组 | 提交记录；接受时 `{threadId,turnId}` |
@@ -68,6 +68,12 @@ Relay 通过 HTTP 连接选定节点上的原生运行时，沿用该运行时�
 | `POST /v1/threads/{threadId}/answers` | `{submissionId,expectedTurnId,answers:[{questionItemId,answer}]}` | 回答原生异步问题；接受时 `{threadId,turnId}`，不接管 writer |
 | `POST /v1/requests/respond` | `{submissionId,key,response:{…}}` | 提交记录；接受时 `{requestId,threadId}` |
 | `POST /v1/interactions/respond` | `{submissionId,sessionId,runtimeGeneration,interactionId,revision,response:{…}}` | 提交记录；接受时为绑定完整交互身份的 `mutation-applied` 回执 |
+
+会话详情支持以下可选视图。
+
+- Android 请求 `?limit=2&view=current`。支持的 Codex 节点返回 `historyView=current`，只读最新一轮持久化历史并合入尚未落盘的实时内容。`changes`、`turnSettings`、`reviewDiagnostics` 只含本页数据。向前翻页仍走详情接口，附带相同视图、`cursor`、`nativeRevision` 和页大小。旧节点忽略视图参数，客户端按原协议处理。
+- 无游标且 `limit=2` 时，可带 `knownHeadRevision`。已就绪且内容匹配时，`historyUnchanged=true` 允许复用已确认的整页消息。当前视图只有一轮且至少 32 个条目时，节点还可返回 `itemPrefix`。客户端下次带上 `knownItemPrefix`，节点重新校验会话、分页版本、轮次身份、状态和已投影的前缀。命中时 `reusedItemPrefix` 回显原令牌，`items` 从上次末条开始替换，包含新增条目。未命中则发送完整当前页。客户端无法复用时清除令牌并重新读取。两种复用都须采用新响应中的权限、交互和任务状态。
+- `view=notifications` 仅用于通知观察，详情和历史页都只返回轮次标识与状态。详情保留标题、活动表、目标状态、审批编号和队列状态等通知所需信息，不可用于核验操作权限。
 
 新版会话读取额外返回 `sessionState`，与旧 `thread/turn/item` 历史投影共存：
 

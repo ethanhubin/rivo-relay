@@ -5,6 +5,10 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import org.json.JSONObject
 
+enum class SessionView(val query: String) {
+    FULL(""), CURRENT("&view=current"), NOTIFICATIONS("&view=notifications")
+}
+
 /** One node event subscription; shared reads are only concurrent, never a stale-response cache. */
 class NodeSessionSync(private val api: RelayApi, private val scope: CoroutineScope) {
     private val publishedActivity = MutableSharedFlow<ActivityObservation>(extraBufferCapacity = 1,
@@ -21,7 +25,8 @@ class NodeSessionSync(private val api: RelayApi, private val scope: CoroutineSco
     internal fun filterActivity(observation: ActivityObservation): JSONObject? = synchronized(lock) {
         activityFence.filter(observation)
     }
-    private data class ReadKey(val threadId: String, val limit: Int, val headRevision: String?)
+    private data class ReadKey(val threadId: String, val limit: Int, val headRevision: String?,
+        val view: SessionView, val itemPrefix: String?)
     private val reads = mutableMapOf<ReadKey, Read>()
     fun invalidate(threadId: String? = null) {
         synchronized(lock) {
@@ -76,17 +81,20 @@ class NodeSessionSync(private val api: RelayApi, private val scope: CoroutineSco
         if (error != null) onInterrupted(error) else emit(checkNotNull(observation.event))
     }
 
-    suspend fun read(threadId: String, freshAfterNanos: Long? = null, limit: Int = 30, knownHeadRevision: String? = null): JSONObject {
+    suspend fun read(threadId: String, freshAfterNanos: Long? = null, limit: Int = 30, knownHeadRevision: String? = null,
+        view: SessionView = SessionView.FULL, knownItemPrefix: String? = null): JSONObject {
         require(limit in 2..100)
         val key: ReadKey
         val read: Read
         synchronized(lock) {
-            key = ReadKey(threadId, limit, knownHeadRevision)
+            key = ReadKey(threadId, limit, knownHeadRevision, view, knownItemPrefix)
             // Control reads own their timeout window; an older notification request
             // must not acquire a new freshness deadline when the chat opens.
             read = reads[key]?.takeUnless { it.result.isCompleted || freshAfterNanos != null && it.startedNanos < freshAfterNanos } ?: Read(scope.async(start = CoroutineStart.LAZY) {
                 val readActivityEpoch = activityReadToken()
                 api.call("/v1/threads/${encoded(threadId)}?limit=$limit" +
+                    view.query +
+                    knownItemPrefix?.let { "&knownItemPrefix=${encoded(it)}" }.orEmpty() +
                     knownHeadRevision?.let { "&knownHeadRevision=${encoded(it)}" }.orEmpty(), background = freshAfterNanos == null)
                     .also { response -> synchronized(lock) {
                         response.optJSONObject("activity")?.let {

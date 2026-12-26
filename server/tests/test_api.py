@@ -194,6 +194,61 @@ class ApiTests(RelayHTTPFixture, unittest.TestCase):
             self.assertEqual(200, status)
             self.assertEqual(item, (result if suffix else result['thread'])['turns'][0]['items'][0])
 
+    def test_notification_reads_keep_outcomes_without_message_or_approval_bodies(self):
+        turn = {"id": "one", "status": "completed", "items": [{"type": "agentMessage", "text": "private"}]}
+        self.app.codex.get_session = lambda *args, **kwargs: {
+            "thread": {"id": "thread-1", "turns": [turn]}, "requests": [{"key": "approval", "params": "private"}],
+            "goal": {"status": "active", "objective": "private"}, "queue": [{"status": "queued", "text": "private"}]}
+        self.app.codex.history = lambda *args, **kwargs: {"turns": [turn], "nextCursor": "next"}
+        for suffix in ("", "/history"):
+            status, result, _ = self.request("GET", "/v1/threads/thread-1" + suffix + "?view=notifications", token=self.token)
+            self.assertEqual(200, status)
+            self.assertNotIn("private", json.dumps(result))
+            self.assertEqual([{"id": "one", "status": "completed"}], result.get("thread", result)["turns"])
+            if suffix:
+                self.assertEqual("next", result["nextCursor"])
+            else:
+                self.assertEqual([{"key": "approval"}], result["requests"])
+                self.assertEqual({"status": "active"}, result["goal"])
+                self.assertEqual([{"status": "queued"}], result["queue"])
+
+    def test_current_view_reuses_verified_items_and_rechecks_state(self):
+        items = [{"id": str(i), "type": "agentMessage", "text": "detail " * 1000} for i in range(100)]
+        turn = {"id": "active", "status": "inProgress", "items": items}
+        source = {"thread": {"id": "thread-1", "turns": [turn]}, "historyView": "current",
+                  "nativeRevision": "r", "nativeSync": {"state": "converging", "historyReady": True},
+                  "requests": [], "control": {"canOperate": True}}
+        self.app.codex.supports_current_view = True
+        def read(*args, **kwargs):
+            self.assertTrue(kwargs["current_view"])
+            return source.copy()
+        self.app.codex.get_session = read
+        path = "/v1/threads/thread-1?limit=2&view=current"
+        status, full, _ = self.request("GET", path, token=self.token)
+        self.assertEqual(200, status)
+        conditional = path + "&knownItemPrefix=" + full["itemPrefix"]
+        items[-1]["text"] = "corrected tail"
+        items.append({"id": "100", "type": "agentMessage", "text": "latest"})
+        source.update(requests=[{"key": "approval"}], control={"canOperate": False})
+        status, delta, _ = self.request("GET", conditional, token=self.token)
+        self.assertEqual(200, status)
+        self.assertEqual(full["itemPrefix"], delta["reusedItemPrefix"])
+        self.assertNotEqual(full["itemPrefix"], delta["itemPrefix"])
+        self.assertEqual(items[-2:], delta["thread"]["turns"][0]["items"])
+        self.assertEqual(101, len(items))
+        self.assertEqual(source["control"], delta["control"])
+        self.assertEqual(source["requests"], delta["requests"])
+        self.assertLess(len(json.dumps(delta)), len(json.dumps(full)) // 100)
+        for change in ({"status": "completed"}, {"id": "different"}, {"items": items[:50]}):
+            source["thread"]["turns"] = [{**turn, **change}]
+            result = self.request("GET", conditional, token=self.token)[1]
+            self.assertNotIn("reusedItemPrefix", result)
+        source["thread"]["turns"] = [turn]
+        items[0]["text"] = "rewritten"
+        corrected = self.request("GET", conditional, token=self.token)[1]
+        self.assertNotIn("reusedItemPrefix", corrected)
+        self.assertEqual(items, corrected["thread"]["turns"][0]["items"])
+
     def test_unchanged_head_omits_large_history_but_rechecks_control(self):
         calls = []
         source = {"thread": {"id": "thread-1", "turns": [{"id": "turn", "items": [
