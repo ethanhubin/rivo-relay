@@ -10,6 +10,14 @@ class SessionSynchronizationTest {
     private fun running() = SessionState(id = "t", activityStatus = "running", snapshot = SessionSnapshot(
         "t", "running", "running", "turn", emptyList(), emptyList(), JSONObject()))
 
+    @Test fun openingShowsNodeActivityWithoutConfirmingControl() {
+        val state = running().copy(snapshot = null).transition(SessionSyncEvent.Open(true))
+        assertEquals("执行中 · 同步中", state.syncStatusLabel())
+        assertEquals("等待回应 · 同步中", state.copy(activityStatus = "waiting").transition(SessionSyncEvent.ReadSlow).syncStatusLabel())
+        assertEquals("同步中", state.copy(activityStatus = "unknown").syncStatusLabel())
+        assertTrue(state.stale)
+    }
+
     @Test fun slowAndFailedBackgroundRefreshPreserveConfirmedPermission() {
         val initial = running()
         val refreshing = initial.transition(SessionSyncEvent.ReadStarted)

@@ -79,6 +79,8 @@ def missing_workspace(error):
 
 
 class CodexService(SessionHandoffMixin):
+    supports_current_view = True
+
     def __init__(self, socket_path=None, on_event=None, codex_home=None, *, connection=None,
                  runtime_mode='app_server', desktop_bridge_dir=None, codex_executable=None):
         self.on_event = on_event or (lambda event: None)
@@ -765,22 +767,24 @@ class CodexService(SessionHandoffMixin):
             return response["thread"]
 
     @read_identity
-    def get_session(self, thread_id, cursor=None, limit=30, native_revision=None):
+    def get_session(self, thread_id, cursor=None, limit=30, native_revision=None, *, current_view=False):
         for attempt in range(3):
             try:
-                return self._session_snapshot(thread_id, cursor=cursor, limit=limit, native_revision=native_revision)
+                return self._session_snapshot(thread_id, cursor=cursor, limit=limit,
+                                              native_revision=native_revision, current_view=current_view)
             except CodexError as error:
                 if error.code != 'session_changed' or attempt == 2:
                     raise
 
-    def _session_snapshot(self, thread_id, cursor=None, limit=30, native_revision=None):
+    def _session_snapshot(self, thread_id, cursor=None, limit=30, native_revision=None, *, current_view=False):
         self.start()
         with self._lock:
             generation, control_epoch = self.connection.generation, self._session_epoch(thread_id)
         activity_token = self.activity.read_token()
         # Reconcile the idle persisted history before resume takes a writer lock.
         # A live Desktop/CLI writer remains authoritative and is never released.
-        history = self.history(thread_id, cursor=cursor, limit=limit, native_revision=native_revision)
+        history = self.history(thread_id, cursor=cursor, limit=limit, native_revision=native_revision,
+                               current_view=current_view)
         # History can take longer than a background activity scan. Fresh native
         # execution evidence below must not inherit the history read's old fence.
         execution_token = self.activity.read_token()
@@ -924,6 +928,11 @@ class CodexService(SessionHandoffMixin):
                 'reviewDiagnostics': review_diagnostics,
                 **execution_projection(status, queue, read_only=read_only, requests=requests,
                                        ownership_unverified=writer_owner == 'unknown')}
+        if current_view:
+            result['historyView'] = 'current'
+            page_ids = {turn['id'] for turn in thread['turns']}
+            for name in ('changes', 'turnSettings', 'reviewDiagnostics'):
+                result[name] = [entry for entry in result[name] if entry.get('turnId') in page_ids]
         with self.interactions.guard(interaction_snapshot), self._lock:
             if (generation != self.connection.generation or control_epoch != self._session_epoch(thread_id)
                     or interaction_snapshot['generation'] != str(generation)):
@@ -951,15 +960,24 @@ class CodexService(SessionHandoffMixin):
         return hashlib.sha256(encoded).hexdigest()
 
     @read_identity
-    def history(self, thread_id, cursor=None, limit=30, native_revision=None):
+    def history(self, thread_id, cursor=None, limit=30, native_revision=None, *, current_view=False):
         self.start()
-        head_limit = 2 if cursor is not None else max(2, min(100, int(limit)))
+        # Both convergence and cursor validation must use the same head width.
+        width = 1 if current_view else 2
+        if current_view and cursor is None:
+            limit = 1
+        head_limit = width if cursor is not None else max(width, min(100, int(limit)))
+
+        def revision_for(turns, *, content=False):
+            token = self._history_revision(thread_id, turns, content=content)
+            return 'c1-' + token if current_view else token
+
         with self.native_journal.read_scope(thread_id, head_limit=head_limit):
             with self._lock:
                 if thread_id in self._created:
                     return {"turns": [], "nextCursor": None, "backwardsCursor": None,
-                            'nativeRevision': self._history_revision(thread_id, []),
-                            'nativeHeadRevision': self._history_revision(thread_id, [], content=True),
+                            'nativeRevision': revision_for([]),
+                            'nativeHeadRevision': revision_for([], content=True),
                             'nativeSync': {'state': 'ready'}}
             native_state = self._native_history_state(thread_id)
             # A verified live writer may leave its current persisted turn marked
@@ -978,9 +996,9 @@ class CodexService(SessionHandoffMixin):
                 raise CodexError('原生历史已变化，请重新读取最近消息', code='history_changed', http_status=409)
             try:
                 if cursor is not None:
-                    head = self.history_adapter.read_page(self.native_journal.connection, thread_id, limit=2)
-                    revision = self._history_revision(thread_id, list(head.turns))
-                    if native_revision is not None and native_revision != revision:
+                    head = self.history_adapter.read_page(self.native_journal.connection, thread_id, limit=width)
+                    revision = revision_for(list(head.turns))
+                    if (current_view or native_revision is not None) and native_revision != revision:
                         raise CodexError('原生历史已变化，请重新读取最近消息', code='history_changed', http_status=409)
                 page = self.history_adapter.read_page(self.native_journal.connection, thread_id,
                         limit=max(1, min(100, int(limit))), cursor=cursor)
@@ -989,8 +1007,8 @@ class CodexService(SessionHandoffMixin):
                 result = {"turns": turns, "nextCursor": page.next_cursor, "backwardsCursor": page.backwards_cursor}
                 revision_turns = (list(head.turns) if cursor is not None else
                                   list(self.history_adapter.read_head(self.native_journal.connection, thread_id).turns)
-                                  if int(limit) < 2 else turns)
-                result['nativeRevision'] = revision if cursor is not None else self._history_revision(thread_id, revision_turns)
+                                  if int(limit) < width else turns)
+                result['nativeRevision'] = revision if cursor is not None else revision_for(revision_turns)
                 if turns:
                     with self._lock:
                         self._materializing.pop(thread_id, None)
@@ -1000,7 +1018,7 @@ class CodexService(SessionHandoffMixin):
                     canonical = []
                     revision_turns = []
                     result = {"turns": [], "nextCursor": None, "backwardsCursor": None,
-                              'nativeRevision': self._history_revision(thread_id, [])}
+                              'nativeRevision': revision_for([])}
                 else:
                     raise
             except NativeHistoryProtocolError as error:
@@ -1028,7 +1046,7 @@ class CodexService(SessionHandoffMixin):
             result['nativeSync']['historyReady'] = history_ready
             # Presentation metadata must not make converged native history look stale.
             self._mark_completed_items(thread_id, result['turns'])
-            result['nativeHeadRevision'] = self._history_revision(thread_id,
+            result['nativeHeadRevision'] = revision_for(
                 result['turns'] if cursor is None else revision_turns, content=True)
             return result
 

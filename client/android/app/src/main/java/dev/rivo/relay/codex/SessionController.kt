@@ -66,7 +66,9 @@ class SessionController(private val api: RelayApi, private val scope: CoroutineS
         val previous = mutable.value
         val retained = if (previous.id == id) previous else recentViews.remove(id)
         mutable.value = (retained ?: SessionState(id = id)).transition(SessionSyncEvent.Open(online)).copy(
-            loadingEarlier = false, pendingMessages = pendingByThread[id].orEmpty(), historyError = null)
+            // A previous visit's scroll depth must not trigger new network reads.
+            historyRequested = false, loadingEarlier = false,
+            pendingMessages = pendingByThread[id].orEmpty(), historyError = null)
         onVisible(id)
         if (!online) {
             // Cancel the old transport immediately; retain read-only content while no route exists.
@@ -176,7 +178,7 @@ class SessionController(private val api: RelayApi, private val scope: CoroutineS
                         if (historyInvalidated) pendingDeltas.clear() else flushDeltas()
                         if (historyInvalidated) {
                             invalidateHistory()
-                            mutable.update { it.transition(SessionSyncEvent.HistoryInvalidated).copy(earlierLoaded = false, historyCursor = null,
+                            mutable.update { it.transition(SessionSyncEvent.HistoryInvalidated).copy(earlierLoaded = false, historyRequested = false, historyCursor = null,
                                 loadingEarlier = false, historyError = null) }
                         }
                         signals.trySend(Unit)
@@ -202,6 +204,7 @@ class SessionController(private val api: RelayApi, private val scope: CoroutineS
                 if (signal?.isClosed == true) break
                 if (cachedHistoryEpoch != historyEpoch) { headCache.clear(); cachedHistoryEpoch = historyEpoch }
                 val knownHeadRevision = headCache.revision
+                val knownItemPrefix = headCache.itemPrefix
                 val requestHistoryEpoch = historyEpoch
                 val requestControlEpoch = controlEpoch
                 mutable.update { it.transition(SessionSyncEvent.ReadStarted) }
@@ -217,12 +220,12 @@ class SessionController(private val api: RelayApi, private val scope: CoroutineS
                     deltaLock.withLock { inFlight = replay }
                     val response = supervisorScope {
                         val read = async {
-                            // Keep control confirmation and live refresh independent of old context.
-                            // Two turns match the acknowledged-head protocol; unchanged polls
-                            // omit item payloads. Older turns use cursor pagination/viewport fill.
-                            withTimeout(readTimeoutMillis) { sync?.read(id, freshAfterNanos = readStarted, limit = 2, knownHeadRevision = knownHeadRevision)
-                                ?: api.call("/v1/threads/${encoded(id)}?limit=2" +
-                                    knownHeadRevision?.let { "&knownHeadRevision=${encoded(it)}" }.orEmpty()) }
+                            // Older nodes ignore view=current and retain the two-turn contract.
+                            withTimeout(readTimeoutMillis) {
+                                eventSource.read(id, freshAfterNanos = readStarted, limit = 2,
+                                    knownHeadRevision = knownHeadRevision, view = SessionView.CURRENT,
+                                    knownItemPrefix = knownItemPrefix)
+                            }
                         }
                         activeRead = read
                         try { read.await() } finally { if (activeRead === read) activeRead = null }
@@ -241,7 +244,9 @@ class SessionController(private val api: RelayApi, private val scope: CoroutineS
                         val previous = mutable.value
                         val revisionChanged = head.historyReady && head.nativeRevision != null &&
                             previous.snapshot?.nativeRevision != head.nativeRevision
-                        val restoreTarget = if (revisionChanged) historyDepthTarget ?: previous.snapshot?.takeIf { previous.earlierLoaded } else null
+                        val restoreTarget = if (revisionChanged) historyDepthTarget ?: previous.snapshot?.takeIf {
+                            previous.earlierLoaded && (head.historyView != "current" || previous.historyRequested)
+                        } else null
                         val snapshot = withContext(Dispatchers.Default) { replay.replay(head) } ?: run {
                             signals.trySend(Unit)
                             head
@@ -252,10 +257,12 @@ class SessionController(private val api: RelayApi, private val scope: CoroutineS
                                 !snapshot.historyReady && previous.snapshot != null -> snapshot.copy(
                                     messages = mergeConvergingMessages(previous.snapshot.messages, snapshot.messages),
                                     turnSettings = mergeConvergingTurnSettings(previous.snapshot.turnSettings, snapshot.turnSettings),
+                                    changes = mergeTurnDiagnostics(previous.snapshot.changes, snapshot.changes),
                                     reviewDiagnostics = mergeTurnDiagnostics(previous.snapshot.reviewDiagnostics, snapshot.reviewDiagnostics),
                                     nativeRevision = previous.snapshot.nativeRevision, historyCursor = previous.historyCursor)
                                 keepEarlier -> snapshot.copy(messages = previous.snapshot?.let { mergeHistoryMessages(it, snapshot) } ?: snapshot.messages,
                                     turnSettings = mergeLatestTurnSettings(previous.snapshot?.turnSettings.orEmpty(), snapshot.turnSettings),
+                                    changes = mergeTurnDiagnostics(previous.snapshot?.changes.orEmpty(), snapshot.changes),
                                     reviewDiagnostics = mergeTurnDiagnostics(previous.snapshot?.reviewDiagnostics.orEmpty(), snapshot.reviewDiagnostics))
                                 else -> snapshot
                             }
@@ -270,6 +277,7 @@ class SessionController(private val api: RelayApi, private val scope: CoroutineS
                         reconcilePending(id, snapshot, authoritativeQueue = true)
                         mutable.update { current ->
                             current.transition(SessionSyncEvent.ReadSucceeded).copy(snapshot = projected, mediaValidationEpoch = current.mediaValidationEpoch + 1,
+                                historyRequested = if (revisionChanged) restoreTarget != null else current.historyRequested,
                                 earlierLoaded = if (revisionChanged) false else current.earlierLoaded,
                                 loadingEarlier = if (revisionChanged) false else current.loadingEarlier,
                                 historyError = if (revisionChanged) null else current.historyError,
@@ -293,6 +301,10 @@ class SessionController(private val api: RelayApi, private val scope: CoroutineS
                     // failure cannot describe the new permission epoch either.
                     if (!isCurrent(id, targetGeneration)) continue
                     if (requestControlEpoch != controlEpoch || requestHistoryEpoch != historyEpoch) { signals.trySend(Unit); continue }
+                    if (e is ApiException && e.code == "head_mismatch" && (knownHeadRevision != null || knownItemPrefix != null)) {
+                        signals.trySend(Unit)
+                        continue
+                    }
                     if (e is TimeoutCancellationException) api.recovery?.failed(java.net.SocketTimeoutException("Session read timed out"))
                     if (isCurrent(id, targetGeneration)) {
                         if (e is ApiException && e.status in setOf(401, 403, 404, 410)) {
@@ -421,9 +433,13 @@ class SessionController(private val api: RelayApi, private val scope: CoroutineS
     fun ensureVisibleHistory() {
         val current = mutable.value
         if (current.loading || current.loadingEarlier || current.stale || current.snapshot?.historyReady != true || current.historyError != null || current.historyCursor == null) return
-        loadEarlier()
+        if (current.snapshot.historyView == "current" && (current.earlierLoaded || current.snapshot.isOngoing)) return
+        loadEarlier(manual = false)
     }
-    fun loadEarlier() {
+
+    fun loadEarlier() = loadEarlier(manual = true)
+
+    private fun loadEarlier(manual: Boolean) {
         val current = mutable.value
         val id = current.id ?: return
         val cursor = current.historyCursor ?: return
@@ -431,22 +447,23 @@ class SessionController(private val api: RelayApi, private val scope: CoroutineS
         val requestHistoryEpoch = historyEpoch
         val requestControlEpoch = controlEpoch
         if (current.loadingEarlier || current.stale || current.snapshot?.historyReady != true || !requestedHistoryCursors.add(cursor)) return
-        mutable.update { it.copy(loadingEarlier = true, historyError = null) }
+        mutable.update { it.copy(loadingEarlier = true, historyError = null, historyRequested = manual || it.historyRequested) }
         historyJob = scope.launch {
             try {
-                val json = withTimeout(readTimeoutMillis) { api.call(historyPagePath(id, cursor, current.snapshot?.nativeRevision)) }
+                val json = withTimeout(readTimeoutMillis) { api.call(historyPagePath(id, cursor, current.snapshot, manual)) }
                 val page = withContext(Dispatchers.Default) { sessionSnapshot(json) }
                 require(page.id == id) { "节点返回了其他会话，请重新同步" }
-                if (!page.historyReady || current.snapshot?.nativeRevision != null && page.nativeRevision != current.snapshot.nativeRevision)
+                if (!page.historyReady || current.snapshot.nativeRevision != null && page.nativeRevision != current.snapshot.nativeRevision)
                     throw ApiException(409, "history_changed", "会话历史已更新")
                 if (isCurrent(id, requestGeneration) && historyEpoch == requestHistoryEpoch) {
                     val latest = mutable.value
-                    if (current.snapshot?.nativeRevision != latest.snapshot?.nativeRevision)
+                    if (current.snapshot.nativeRevision != latest.snapshot?.nativeRevision)
                         throw ApiException(409, "history_changed", "会话历史已更新")
                     val cursorAfter = page.historyCursor?.takeUnless { it in requestedHistoryCursors }
                     if (publishHistory(id, requestGeneration, requestHistoryEpoch, page.nativeRevision, cursorAfter, false) { base ->
                         base.copy(messages = prependNativePage(page.messages, base.messages),
                             turnSettings = prependTurnSettings(page.turnSettings, base.turnSettings),
+                            changes = mergeTurnDiagnostics(page.changes, base.changes),
                             reviewDiagnostics = mergeTurnDiagnostics(page.reviewDiagnostics, base.reviewDiagnostics))
                     }) reconcilePending(id, page)
                 }
@@ -461,7 +478,7 @@ class SessionController(private val api: RelayApi, private val scope: CoroutineS
                     if (e is ApiException && e.status == 409) {
                         historyEpoch++
                         requestedHistoryCursors.clear()
-                        mutable.update { it.copy(earlierLoaded = false, historyCursor = null, historyError = null) }
+                        mutable.update { it.copy(earlierLoaded = false, historyRequested = false, historyCursor = null, historyError = null) }
                         refresh()
                     } else {
                         requestedHistoryCursors.remove(cursor)
@@ -471,9 +488,11 @@ class SessionController(private val api: RelayApi, private val scope: CoroutineS
             }
         }
     }
-    private fun historyPagePath(id: String, cursor: String, revision: String?) =
-        "/v1/threads/${encoded(id)}?cursor=${encoded(cursor)}&limit=30" +
-            revision?.let { "&nativeRevision=${encoded(it)}" }.orEmpty()
+    private fun historyPagePath(id: String, cursor: String, snapshot: SessionSnapshot, manual: Boolean = true): String {
+        val page = if (snapshot.historyView == "current") "view=current&limit=${if (manual) 2 else 1}" else "limit=30"
+        return "/v1/threads/${encoded(id)}?cursor=${encoded(cursor)}&$page" +
+            snapshot.nativeRevision?.let { "&nativeRevision=${encoded(it)}" }.orEmpty()
+    }
 
     private suspend fun publishHistory(id: String, generation: Long, epoch: Long, revision: String?, cursor: String?,
         loading: Boolean? = null, project: (SessionSnapshot) -> SessionSnapshot): Boolean {
@@ -514,9 +533,9 @@ class SessionController(private val api: RelayApi, private val scope: CoroutineS
             try {
                 while (snapshot.historyCursor != null && (snapshot.turnSettings.size < previousTurns.size ||
                         oldest != null && snapshot.turnSettings.none { it.turnId == oldest })) {
-                    val cursor = snapshot.historyCursor ?: break
+                    val cursor = snapshot.historyCursor
                     if (!visited.add(cursor)) break
-                    val json = withTimeout(readTimeoutMillis) { api.call(historyPagePath(id, cursor, head.nativeRevision)) }
+                    val json = withTimeout(readTimeoutMillis) { api.call(historyPagePath(id, cursor, head)) }
                     val page = withContext(Dispatchers.Default) { sessionSnapshot(json) }
                     require(page.id == id) { "节点返回了其他会话，请重新同步" }
                     if (!page.historyReady || page.nativeRevision != head.nativeRevision)
@@ -526,12 +545,14 @@ class SessionController(private val api: RelayApi, private val scope: CoroutineS
                     snapshot = withContext(Dispatchers.Default) {
                         snapshot.copy(messages = prependNativePage(page.messages, snapshot.messages),
                             turnSettings = prependTurnSettings(page.turnSettings, snapshot.turnSettings),
+                            changes = mergeTurnDiagnostics(page.changes, snapshot.changes),
                             reviewDiagnostics = mergeTurnDiagnostics(page.reviewDiagnostics, snapshot.reviewDiagnostics),
                             historyCursor = page.historyCursor?.takeUnless { it in visited })
                     }
                     if (!publishHistory(id, targetGeneration, targetEpoch, head.nativeRevision, snapshot.historyCursor) { latest ->
                         latest.copy(messages = mergeHistoryMessages(snapshot, latest),
                             turnSettings = mergeLatestTurnSettings(snapshot.turnSettings, latest.turnSettings),
+                            changes = mergeTurnDiagnostics(snapshot.changes, latest.changes),
                             reviewDiagnostics = mergeTurnDiagnostics(snapshot.reviewDiagnostics, latest.reviewDiagnostics))
                     }) return@launch
                     reconcilePending(id, page)
@@ -550,7 +571,7 @@ class SessionController(private val api: RelayApi, private val scope: CoroutineS
                     if (handlePageAccessFailure(e, requestControlEpoch)) return@launch
                     if (e is ApiException && e.status == 409) {
                         invalidateHistory()
-                        mutable.update { it.copy(earlierLoaded = false, historyCursor = null, historyError = null) }
+                        mutable.update { it.copy(earlierLoaded = false, historyRequested = false, historyCursor = null, historyError = null) }
                         refresh()
                     } else mutable.update { it.copy(historyError = message(e)) }
                 }

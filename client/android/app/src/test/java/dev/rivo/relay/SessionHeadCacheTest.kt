@@ -10,6 +10,40 @@ class SessionHeadCacheTest {
     private fun full() = JSONObject("""{"thread":{"id":"t","turns":[{"id":"turn","status":"completed","items":[{"id":"answer","type":"agentMessage","text":"reply"}]}]},"nativeHeadRevision":"head1","nativeRevision":"r1","nativeSync":{"state":"ready"},"control":{"canOperate":true},"requests":[],"settings":{}}""")
     private fun unchanged() = JSONObject("""{"thread":{"id":"t","name":"renamed"},"nativeHeadRevision":"head1","nativeRevision":"r1","nativeSync":{"state":"ready"},"historyUnchanged":true,"readOnly":true,"control":{"canOperate":false},"requests":[{"key":"approval","method":"approve","params":{}}],"turnSettings":[{"turnId":"turn","model":"new-model"}],"settings":{}}""")
 
+    @Test fun currentPrefixReusesOnlyStableItemsAndAppliesFreshMetadata() {
+        val cache = SessionHeadCache()
+        val base = full().put("historyView", "current").put("itemPrefix", "2.first")
+            .put("nativeSync", JSONObject().put("state", "converging").put("historyReady", true))
+        val old = base.getJSONObject("thread").getJSONArray("turns").getJSONObject(0).getJSONArray("items")
+        old.put(JSONObject().put("id", "hidden").put("type", "hook_prompt"))
+        old.put(JSONObject().put("id", "last").put("type", "agentMessage").put("text", "partial"))
+        val first = cache.resolve(base)
+        cache.remember(first)
+        assertNull(cache.revision)
+        assertEquals("2.first", cache.itemPrefix)
+        val incoming = full().put("historyView", "current").put("reusedItemPrefix", "2.first")
+            .put("itemPrefix", "3.next").put("readOnly", true)
+        val tail = incoming.getJSONObject("thread").getJSONArray("turns").getJSONObject(0).getJSONArray("items")
+        tail.getJSONObject(0).put("id", "last").put("text", "complete")
+        tail.put(JSONObject().put("id", "next").put("type", "agentMessage").put("text", "new"))
+        val updated = cache.resolve(incoming)
+        assertSame(first.snapshot.messages.first(), updated.snapshot.messages.first())
+        assertEquals(listOf("reply", "complete", "new"), updated.snapshot.messages.map { it.text })
+        assertTrue(updated.snapshot.readOnly)
+        assertEquals(4, updated.json.getJSONObject("thread").getJSONArray("turns").getJSONObject(0).getJSONArray("items").length())
+        assertEquals(2, tail.length())
+        assertFalse(updated.json.has("reusedItemPrefix"))
+        cache.remember(updated)
+        cache.remember(cache.resolve(unchanged().put("historyView", "current")))
+        assertEquals("3.next", cache.itemPrefix)
+        for (bad in listOf(incoming.put("nativeRevision", "rollback"), JSONObject(incoming.toString())
+                .put("nativeRevision", "r1").put("reusedItemPrefix", "2.wrong"))) {
+            cache.remember(first)
+            assertTrue(runCatching { cache.resolve(bad) }.exceptionOrNull() is ApiException)
+            assertNull(cache.itemPrefix)
+        }
+    }
+
     @Test fun largeMessageIsReusedButControlRequestsAndTurnSettingsAreFresh() {
         val cache = SessionHeadCache()
         val original = full()

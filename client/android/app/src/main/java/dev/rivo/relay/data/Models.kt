@@ -51,12 +51,15 @@ data class SessionSnapshot(val id: String, val name: String, val status: String,
     val messages: List<NativeMessage>, val requests: List<NativeRequest>, val settings: JSONObject, val historyCursor: String? = null, val readOnly: Boolean = false, val queue: List<QueueTask> = emptyList(), val plan: JSONObject? = null, val tokenUsage: JSONObject? = null, val changes: List<JSONObject> = emptyList(), val updatedAt: Long = 0, val turnSettings: List<NativeTurnSettings> = emptyList(),
     val nativeRevision: String? = null, val nativeSyncState: String = "ready", val recoveryTask: QueueTask? = null,
     val recoveryRequired: Boolean = false, val nativeExecution: String = "", val deliveryState: String = "",
-    val displayState: String = "", val writerOwner: String = "", val queueDepth: Int = 0, val reviewDiagnostics: List<JSONObject> = emptyList(), val nativeRuntime: JSONObject? = null, val goal: JSONObject? = null, val goalSupported: Boolean = false, val control: JSONObject? = null, val workspaceUnavailable: Boolean = false, val persistedHistoryReady: Boolean = false, val resumeTurnId: String = "", val canAnswerQuestions: Boolean = false, val questionAnswerStates: JSONObject = JSONObject(), val capabilities: JSONObject? = null, val runtimeSessionValid: Boolean? = null) {
+    val displayState: String = "", val writerOwner: String = "", val queueDepth: Int = 0, val reviewDiagnostics: List<JSONObject> = emptyList(), val nativeRuntime: JSONObject? = null, val goal: JSONObject? = null, val goalSupported: Boolean = false, val control: JSONObject? = null, val workspaceUnavailable: Boolean = false, val persistedHistoryReady: Boolean = false, val resumeTurnId: String = "", val canAnswerQuestions: Boolean = false, val questionAnswerStates: JSONObject = JSONObject(), val capabilities: JSONObject? = null, val runtimeSessionValid: Boolean? = null,
+    val historyView: String = "") {
     val isOngoing: Boolean get() = activeTurnId.isNotBlank() || status in setOf("running", "waiting") || (nativeExecution.isBlank() && goal?.string("status") == "active")
     val shouldQueueInput: Boolean get() = isOngoing || requests.isNotEmpty() || (!recoveryRequired && queue.isNotEmpty())
     val nativeReady: Boolean get() = nativeSyncState == "ready"
     val historyReady: Boolean get() = nativeReady || persistedHistoryReady
 }
+
+internal fun JSONObject.isHiddenMessage() = string("type").replace("_", "").lowercase() == "hookprompt"
 
 /** Project native items by IDs, never by text matching or by duplicating a local history. */
 fun sessionSnapshot(json: JSONObject): SessionSnapshot {
@@ -71,7 +74,7 @@ fun sessionSnapshot(json: JSONObject): SessionSnapshot {
             (turn.opt("durationMs") as? Number)?.toLong()?.takeIf { it >= 0 })
     }
     val messages = thread.objects("turns").flatMap { turn ->
-        turn.objects("items").filterNot { it.string("type").replace("_", "").lowercase() == "hookprompt" }.map { item ->
+        turn.objects("items").filterNot { it.isHiddenMessage() }.map { item ->
             val type = item.string("type")
             val content = if (type in setOf("userMessage", "user_message")) item.objects("content").map { part ->
                 if (part.string("type") == "text") JSONObject(part.toString()).put("text", visibleUserText(part.string("text"))) else part
@@ -98,7 +101,8 @@ fun sessionSnapshot(json: JSONObject): SessionSnapshot {
         json.string("nativeRevision").takeIf(String::isNotBlank), json.optJSONObject("nativeSync")?.string("state")?.ifBlank { "ready" } ?: "ready",
         json.optJSONObject("recoveryTask")?.let(::queueTask), json.optBoolean("recoveryRequired"), json.string("nativeExecution"),
         json.string("deliveryState"), json.string("displayState"), json.string("writerOwner"), json.optInt("queueDepth").coerceAtLeast(0),
-        mergeTurnDiagnostics(emptyList(), json.objects("reviewDiagnostics")), json.optJSONObject("nativeRuntime"), json.optJSONObject("goal"), json.optBoolean("goalSupported"), json.optJSONObject("control"), json.optBoolean("workspaceUnavailable"), json.optJSONObject("nativeSync")?.optBoolean("historyReady") == true, json.string("resumeTurnId"), json.optBoolean("canAnswerQuestions"), json.optJSONObject("questionAnswerStates") ?: JSONObject(), json.optJSONObject("capabilities")).withRuntimeSession(json)
+        mergeTurnDiagnostics(emptyList(), json.objects("reviewDiagnostics")), json.optJSONObject("nativeRuntime"), json.optJSONObject("goal"), json.optBoolean("goalSupported"), json.optJSONObject("control"), json.optBoolean("workspaceUnavailable"), json.optJSONObject("nativeSync")?.optBoolean("historyReady") == true, json.string("resumeTurnId"), json.optBoolean("canAnswerQuestions"), json.optJSONObject("questionAnswerStates") ?: JSONObject(), json.optJSONObject("capabilities"),
+        historyView = json.string("historyView")).withRuntimeSession(json)
 }
 
 fun mergeTurnDiagnostics(previous: List<JSONObject>, latest: List<JSONObject>): List<JSONObject> =

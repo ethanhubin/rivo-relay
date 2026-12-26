@@ -288,6 +288,27 @@ class ReadScopeTests(unittest.TestCase):
             'turnId': TURN, 'status': 'inProgress'}, 'writerBusy': True, 'historyEpoch': 'epoch'})
         return native, service
 
+    def test_current_view_reads_one_turn_and_validates_its_own_cursor(self):
+        native, service = self.service(pinned=True)
+        service._observe('thread', 'changes', 'old', {'summary': 'older'})
+        service._observe('thread', 'changes', TURN, {'summary': 'current'})
+        first = service.get_session('thread', current_view=True, limit=2)
+        self.assertEqual('current', first['historyView'])
+        self.assertEqual([TURN], [entry['turnId'] for entry in first['changes']])
+        self.assertEqual([1], [p['limit'] for m, p in native.calls if m == 'thread/turns/list'])
+        native.calls.clear()
+        older = service.get_session('thread', cursor=first['nextCursor'], limit=2, current_view=True,
+                                    native_revision=first['nativeRevision'])
+        self.assertEqual([1, 2], [p['limit'] for m, p in native.calls if m == 'thread/turns/list'])
+        self.assertEqual(['old'], [entry['turnId'] for entry in older['changes']])
+        self.assertEqual(first['nativeRevision'], older['nativeRevision'])
+        legacy = service.history('thread', limit=2)
+        self.assertNotEqual(first['nativeHeadRevision'], legacy['nativeHeadRevision'])
+        for revision in (None, legacy['nativeRevision']):
+            with self.assertRaises(CodexError) as raised:
+                service.history('thread', cursor='older', native_revision=revision, current_view=True)
+            self.assertEqual('history_changed', raised.exception.code)
+
     def test_convergence_uses_returned_head_page_once_on_pinned_host(self):
         native, service = self.service(pinned=True)
         first = service.history('thread')
