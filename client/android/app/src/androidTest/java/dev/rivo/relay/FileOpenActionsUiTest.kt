@@ -1,9 +1,11 @@
 package dev.rivo.relay
 
+import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.ComponentActivity
 import androidx.compose.material3.Surface
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -42,12 +44,13 @@ class FileOpenActionsUiTest {
         val actions = mutableListOf<FileAction>()
         var dismissed = false
         compose.setContent { RivoTheme { Surface {
-            FileOpenActions("release.apk", true, { actions += it }, { dismissed = true })
+            FileOpenActions("release.apk", true, { actions += it }, { dismissed = true }, "/project/release.apk")
         } } }
         compose.onNodeWithTag("file_open_actions").assertIsDisplayed()
         compose.onNodeWithText("release.apk").assertIsDisplayed()
         compose.onNodeWithText("打开").assertIsDisplayed()
         compose.onNodeWithTag("share_file").assertDoesNotExist()
+        compose.onNodeWithText("复制链接").assertDoesNotExist()
         compose.runOnIdle { assertTrue(actions.isEmpty()) }
         compose.onNodeWithTag("save_file").performClick()
         compose.onNodeWithTag("open_file").performClick()
@@ -55,9 +58,29 @@ class FileOpenActionsUiTest {
         compose.runOnIdle { assertEquals(listOf(FileAction.SAVE, FileAction.OPEN), actions); assertTrue(dismissed) }
     }
 
+    @Test fun apkCopiesFullDownloadLinkAndDismissesWithoutStartingTransfer() {
+        val source = "https://example.com/latest.apk?token=a%2Fb&download=1#part"
+        var dismissed = false
+        compose.setContent { RivoTheme {
+            CompositionLocalProvider(LocalCodexLinkForwarder provides { error("Unexpected forward") }) {
+                FileOpenActions("latest.apk", true, { error("Unexpected file action: $it") }, { dismissed = true }, source)
+            }
+        } }
+        compose.onNodeWithText("发送到 Codex").assertDoesNotExist()
+        compose.onNodeWithText("复制链接").assertIsDisplayed().performClick()
+        compose.runOnIdle {
+            assertTrue(dismissed)
+            val clipboard = compose.activity.getSystemService(ClipboardManager::class.java)
+            assertEquals(source, clipboard.primaryClip?.getItemAt(0)?.text?.toString())
+        }
+    }
+
     @Test fun ordinaryFilesOfferShareOpenAndSaveWithoutImplicitAction() {
         val actions = mutableListOf<FileAction>()
-        compose.setContent { RivoTheme { Surface { FileOpenActions("report.docx", false, { actions += it }, {}) } } }
+        compose.setContent { RivoTheme { Surface {
+            FileOpenActions("report.docx", false, { actions += it }, {}, "http://example.com/report.docx")
+        } } }
+        compose.onNodeWithText("复制链接").assertIsDisplayed()
         compose.onNodeWithText("report.docx").assertIsDisplayed()
         compose.onNodeWithText("用其他应用打开").assertIsDisplayed()
         compose.runOnIdle { assertTrue(actions.isEmpty()) }

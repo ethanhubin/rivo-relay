@@ -1,14 +1,18 @@
 package dev.rivo.relay.ui.chat
 
 import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.widget.Toast
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -64,7 +68,17 @@ internal fun FileOpenActions(name: String, isApk: Boolean, onAction: (FileAction
         text = { dev.rivo.relay.ui.chat.ThemedTextContextMenu { Column {
             Text(if (isApk) "选择保存到本机或打开 APK。" else "选择打开文件、保存到本机或分享。")
             if (!isApk) TextButton(onClick = { onAction(FileAction.SHARE) }, modifier = Modifier.testTag("share_file")) { Text("分享") }
-            source?.let { ForwardLinkButton(it, name, onDismiss) }
+            if (source != null && isHttpWebLink(source)) {
+                val context = LocalContext.current
+                TextButton(onClick = {
+                    context.getSystemService(ClipboardManager::class.java)
+                        .setPrimaryClip(ClipData.newPlainText("下载链接", source))
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                        Toast.makeText(context, "链接已复制", Toast.LENGTH_SHORT).show()
+                    }
+                    onDismiss()
+                }, modifier = Modifier.testTag("copy_file_link")) { Text("复制链接") }
+            }
         } } },
         confirmButton = { TextButton(onClick = { onAction(FileAction.OPEN) }, modifier = Modifier.testTag("open_file")) { Text(if (isApk) "打开" else "用其他应用打开") } },
         dismissButton = { Row {
