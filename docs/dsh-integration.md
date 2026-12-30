@@ -2,7 +2,7 @@
 
 本方案让 Rivo 节点连接正在运行的 DSH Web/Desktop Host，Android 继续使用原有节点、项目、会话和审批界面。DSH 保持历史与执行权威，Rivo 负责扫码鉴权、移动显示和提交核对。一个验证节点使用独立的 Rivo workspace 与端口，避免替换现有 Codex 节点。
 
-当前插件 `0.2.3` 适配 DeepSeek Harness `0.2.3-alpha.4`。使用旧版 DSH 的节点可继续使用与其版本匹配的桥接包。
+当前插件 `0.2.4` 适配 DeepSeek Harness `0.4.1-alpha.1`。仍在使用 DSH `0.2.3-alpha.4` 的节点请保留插件 `0.2.3`。DSH 启动时会跳过与当前版本不匹配的插件。
 
 ## 先核实并更新实际运行时
 
@@ -19,6 +19,8 @@ python3 scripts/verify-dsh.py \
 
 它读取安装包的 `Info.plist` 和官方更新 feed，核对桥的适配版本，再查询桥状态与 Relay `/health`。JSON 中任何检查失败会返回非零退出码。首次尚未安装桥/启动 Relay 时，相应检查失败是预期结果。脚本不安装、不修改 profile、不重启服务、不生成配对码、不清除 APP 数据，也不访问聊天历史。`/health` 本身不返回后端类型，必须同时核对下方 `--runtime dsh` 启动参数。
 
+升级后若「设置 → 会话模式」显示传统模式加载失败，先检查原生错误。若出现 `agent-preset/invalid`，且提示 `workflow-ptc` 和 `tool-workflow` 未启动，请备份当前 profile 的 `cordis.patch.yml`。DSH `0.4.1-alpha.1` 已移除这两个组件。只从受影响的预设中删除这两个插件条目及各自的子配置，保留同组的子智能体工具。待任务及审批结束后重启 DSH，再检查传统模式和 Rivo 连接。仅检查 `/health` 无法发现预设加载失败。
+
 ## 安装 Rivo Relay 插件
 
 桥源码和 npm 包位于 [`integrations/rivo-dsh-bridge`](../integrations/rivo-dsh-bridge/DEVELOPMENT.md)。在仓库根目录打包，使用实际运行的 DSH profile 安装。桌面通常是 `desktop`，Web 通常是 `web`。
@@ -26,7 +28,7 @@ python3 scripts/verify-dsh.py \
 ```sh
 mkdir -p "$PWD/workspace/artifacts"
 npm pack ./integrations/rivo-dsh-bridge --pack-destination "$PWD/workspace/artifacts"
-dsh plugin --profile desktop add "$PWD/workspace/artifacts/rivo-dsh-bridge-0.2.3.tgz"
+dsh plugin --profile desktop add "$PWD/workspace/artifacts/rivo-dsh-bridge-0.2.4.tgz"
 ```
 
 从旧版迁移时，先停用之前手动添加的 `index.mjs` 插件行，释放原桥 socket，再安装 bundle。确认「插件 → Rivo Relay」已启用。桥使用 DSH 当前 Host 的原生会话服务；桥接 socket 默认为 `$DSH_HOME/rivo/bridge.sock`，未设置 `DSH_HOME` 时使用 `~/.dsh/rivo/bridge.sock`。
