@@ -6,6 +6,52 @@ import json
 import re
 
 
+def _node_fields(source, keys):
+    # Omit oversized metadata rather than truncating an identity or generation.
+    result = {}
+    for key in keys:
+        if key not in source:
+            continue
+        value = source[key]
+        if (value is None or isinstance(value, bool)
+                or isinstance(value, int) and value.bit_length() <= 64
+                or isinstance(value, str) and len(value) <= 256):
+            result[key] = value
+    return result
+
+
+def node_runtime(status: dict) -> dict:
+    """Only connection metadata belongs in Android's 64 KiB /v1/node probe."""
+    result = _node_fields(status, (
+        'runtime', 'displayName', 'connected', 'generation', 'supportedRuntimeVersion',
+        'transport', 'runtimeId', 'runtimeMode', 'preferredWriter', 'pinnedWriterCount',
+        'desktopShared', 'desktopVerification', 'sessionIsolation', 'metadataConnected',
+        'ownedWriter', 'platform', 'version', 'hostCommands', 'workspaceWrites', 'error',
+    ))
+    if isinstance(status.get('writerGenerations'), dict):
+        result['writerGenerations'] = _node_fields(status['writerGenerations'], ('app_server', 'desktop'))
+    bridge = status.get('bridge')
+    if isinstance(bridge, dict):
+        result['bridge'] = _node_fields(bridge, (
+            'available', 'writerReady', 'connectionState', 'protocolVersion', 'provenance', 'error',
+        ))
+        if isinstance(bridge.get('capabilities'), dict):
+            result['bridge']['capabilities'] = _node_fields(bridge['capabilities'], (
+                'nativeRpc', 'sharedNotifications', 'humanResponses', 'desktopOwnedTools', 'nativeHostProbe',
+            ))
+    # Legacy backend flags are also merged into top-level capabilities. The
+    # versioned operation declaration is produced separately by the adapter.
+    flags = status.get('capabilities')
+    if isinstance(flags, dict):
+        legacy = _node_fields(flags, ('runtime',))
+        if len(flags) <= 32:
+            legacy.update({key: value for key, value in flags.items()
+                           if isinstance(key, str) and len(key) <= 64 and key.isascii()
+                           and key.isidentifier() and isinstance(value, bool)})
+        result['capabilities'] = legacy
+    return result
+
+
 def _item(item: dict, *, thread_id=None, turn_id=None, compact_images=False, completed=False) -> dict:
     kind = str(item.get("type", "")).replace("_", "").lower()
     result = item.get("result")

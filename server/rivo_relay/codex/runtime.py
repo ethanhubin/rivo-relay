@@ -178,8 +178,9 @@ class RuntimeConnection:
             result = dict(self._backend(self._preferred).status())
             bridge = dict(self.desktop.status().get('bridge', {}))
             bridge['error'] = self._identity_error or self.desktop.status().get('error')
+            # Keep per-thread routes private and the Android identity probe bounded.
             result.update(runtimeMode=self.mode, preferredWriter=self._preferred, bridge=bridge,
-                          generation=self.generation, pinnedWriters=dict(self._pins),
+                          generation=self.generation, pinnedWriterCount=len(self._pins),
                           writerGenerations=dict(self._backend_generations))
             return result
 
@@ -275,10 +276,19 @@ class RuntimeConnection:
             pinned = thread_id in self._pins
         if not pinned: self._refresh()
         with self._lock:
-            selected = self._pins.setdefault(thread_id, self._preferred)
-            backend = self._backend(selected)
-            bind = getattr(backend, 'history_host_connection', None)
-            return bind(thread_id) if bind else backend
+            self._pins.setdefault(thread_id, self._preferred)
+            return self._thread_host(thread_id)
+
+    def activity_host_connection(self, thread_id):
+        # A catalog scan only needs the host for this read. It must respect
+        # existing routes without claiming a writer for every cold thread.
+        with self._lock:
+            return self._thread_host(thread_id)
+
+    def _thread_host(self, thread_id):
+        backend = self._backend(self._pins.get(thread_id, self._preferred))
+        bind = getattr(backend, 'history_host_connection', None)
+        return bind(thread_id) if bind else backend
 
     @contextmanager
     def auxiliary_connection(self):

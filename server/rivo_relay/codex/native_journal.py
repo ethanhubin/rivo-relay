@@ -167,7 +167,8 @@ class NativeJournal:
     def execution_states(self, thread_ids, *, running_only=False):
         if not self.supported or not thread_ids:
             return {}
-        binder = getattr(self._connection, 'history_host_connection', None)
+        binder = (getattr(self._connection, 'activity_host_connection', None)
+                  or getattr(self._connection, 'history_host_connection', None))
         groups = {}
         for thread_id in thread_ids:
             connection = binder(thread_id) if binder else self._connection

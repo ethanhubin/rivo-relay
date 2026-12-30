@@ -14,6 +14,7 @@ from rivo_relay.codex.connection import CodexError, NativeConnection
 from rivo_relay.codex.desktop import DesktopConnection
 from rivo_relay.codex.host_probe import native_host_info
 from rivo_relay.codex.runtime import RuntimeConnection
+from rivo_relay.codex.native_journal import NativeJournal
 
 
 HOST = Path(__file__).parents[1] / 'rivo_relay/codex/desktop_host.cjs'
@@ -272,6 +273,47 @@ class RuntimeTests(unittest.TestCase):
         self.events = []
         return RuntimeConnection(native=self.native, desktop=self.desktop,
                                  clock=lambda: self.now, on_event=self.events.append)
+
+    def test_node_probe_stays_small_with_many_history_pins(self):
+        runtime = self.runtime()
+        runtime.start()
+        for i in range(2000):
+            runtime.history_host_connection(f'00000000-0000-0000-0000-{i:012d}')
+        status = runtime.status()
+        # Android limits the entire /v1/node identity response to 64 KiB.
+        self.assertLess(len(json.dumps(status).encode()), 4096)
+        self.assertNotIn('pinnedWriters', status)
+        self.assertEqual(2000, status['pinnedWriterCount'])
+        self.desktop.ready = True
+        self.now = 2
+        runtime.start()
+        self.now = 5
+        runtime.start()
+        self.assertEqual('desktop', runtime.status()['preferredWriter'])
+        self.assertIs(self.native, runtime.history_host_connection('00000000-0000-0000-0000-000000000000'))
+
+    def test_activity_scans_follow_existing_routes_without_pinning_cold_threads(self):
+        runtime = self.runtime()
+        runtime.start()
+        runtime.history_host_connection('bound')
+        self.desktop.ready = True
+        self.now = 2
+        runtime.start()
+        self.now = 5
+        runtime.start()
+        journal = NativeJournal(runtime, None)
+        ids = ['bound'] + [f'cold-{n}' for n in range(2000)]
+
+        def scan(thread_id, operation, *, threadIds, **kwargs):
+            return {'states': {tid: journal.connection.name for tid in threadIds}}
+
+        with patch.object(journal, '_call', side_effect=scan):
+            for running_only in (True, False):
+                states = journal.execution_states(ids, running_only=running_only)
+                self.assertEqual('app_server', states.pop('bound'))
+                self.assertEqual(dict.fromkeys(ids[1:], 'desktop'), states)
+                self.assertEqual(1, runtime.status()['pinnedWriterCount'])
+                self.assertEqual(set(), runtime.update_threads())
 
     def test_auto_hysteresis_and_unmaterialized_thread_pinning(self):
         runtime = self.runtime()

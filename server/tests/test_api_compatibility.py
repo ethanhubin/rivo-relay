@@ -24,6 +24,26 @@ class NodeContractTests(RelayHTTPFixture, unittest.TestCase):
         self.assertTrue(info['capabilities']['nativeTestStub'])
         self.assertEqual(999, info['releaseCode'])
 
+    def test_node_identity_excludes_unbounded_backend_diagnostics(self):
+        # The Android route probe rejects a response larger than 64 KiB.
+        routes = {f'thread-{i}': 'app_server' for i in range(10000)}
+        native = {'connected': True, 'runtime': 'relay-stdio-metadata', 'runtimeMode': 'stdio',
+                  'preferredWriter': 'app_server', 'pinnedWriterCount': len(routes),
+                  'pinnedWriters': routes, 'futureDiagnostics': routes, 'error': '错' * 65536,
+                  'bridge': {'writerReady': False, 'history': routes},
+                  'capabilities': {'nativeTestStub': True, 'trace': routes}}
+        with patch.object(self.native, 'status', return_value=native):
+            status, info, headers = self.request('GET', '/v1/node', token=self.token)
+        self.assertEqual(200, status)
+        self.assertLessEqual(int(headers['Content-Length']), 64 * 1024)
+        self.assertEqual(self.config.node_id, info['id'])
+        self.assertEqual('app_server', info['runtime']['preferredWriter'])
+        self.assertEqual(10000, info['runtime']['pinnedWriterCount'])
+        self.assertFalse(info['runtime']['bridge']['writerReady'])
+        self.assertTrue(info['capabilities']['nativeTestStub'])
+        self.assertNotIn('thread-0', json.dumps(info))
+        self.assertEqual(10000, len(native['pinnedWriters']))
+
     def test_old_client_without_negotiation_keeps_basic_reads_and_deduplicated_text(self):
         for path in ('/v1/projects', '/v1/threads?projectId=project-1',
                      '/v1/threads/thread-1', '/v1/threads/thread-1/history'):

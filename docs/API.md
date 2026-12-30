@@ -34,6 +34,8 @@ Relay 通过 HTTP 连接选定节点上的原生运行时，沿用该运行时�
 
 配对码只由电脑本地 `pair` CLI 生成，没有远程生成码路由。默认 5 分钟且只兑换一次；大小写和分组连字符可归一化，过期/已消费/无效码均返回 401，限流返回 429。节点连接 token 与 OpenAI/Codex 登录 token 不同。
 
+Android 在选择连接路径时会校验 `GET /v1/node` 的节点 ID，响应正文上限为 64 KiB。该接口只返回节点身份、兼容性、能力和连接摘要。Codex 的 `runtime.pinnedWriterCount` 是当前进程内已绑定会话路由的数量，不能作为活动任务数。逐会话路由表、历史及批量诊断数据不随此接口返回。
+
 `runtime` 保留各后端的连接元数据。Codex 的连接方式、runtimeId、generation、runtimeMode、preferredWriter 与 bridge 就绪/验证状态不应作为所有后端的必选字段。只有已验证的 Desktop 桥接连接可报告 `desktopShared=true`；普通 daemon 或未知状态不能推断为 Desktop 共享。`capabilities.media/speech` 明确广告可用媒体/语音能力，缺省字段不能推断支持。
 
 新节点通过 `capabilities: {schemaVersion:1,operations:{…}}` 声明行为能力；每项包含 `supported`、`available` 和可选 `reasonCode`。操作名包括 `session.send/interrupt/queue/settings/models/goal`、`interaction.respond`、`files.read/upload/browse` 等，完整集合见 [`runtime_capabilities.py`](../server/rivo_relay/runtime_capabilities.py)。会话快照同样返回 `capabilities`，会话只能收紧节点权限。新协议的未知操作、未知版本和缺失声明默认拒绝；旧节点没有这套声明时，新 APP 保留旧兼容行为。服务端使用同一声明准入，并在原生执行边界继续校验权限和请求代际。
