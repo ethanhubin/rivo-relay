@@ -12,7 +12,7 @@ from .config import Config
 from .queue import ExecutionQueue
 from .database import Database
 from .events import EventBus
-from .client_projection import client_event
+from .client_projection import client_event, node_runtime
 from .pairing import PairingStore
 from .submissions import SubmissionStore, SubmissionConflict, SubmissionNotFound
 from .todos import TodoStore
@@ -99,7 +99,7 @@ class RelayApp:
 
     def node(self) -> dict:
         from .compatibility import declaration
-        native = self.backend.status()
+        native = node_runtime(self.backend.status())
         capabilities = self.backend_capabilities(connected=bool(native.get('connected')))
         return {"id": self.config.node_id, "name": self.node_name.get(),
                 **({"lanCertificatePin": self.lan_certificate_pin} if self.lan_certificate_pin else {}),

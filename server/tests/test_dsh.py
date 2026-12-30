@@ -295,6 +295,9 @@ class DshHttpTests(RelayHTTPFixture, unittest.TestCase):
 
     def test_codex_only_compatibility_and_reset_are_not_advertised_or_dispatched(self):
         _, node, _ = self.request('GET', '/v1/node', token=self.token)
+        self.assertEqual('dsh', node['runtime']['runtime'])
+        self.assertFalse(node['runtime']['capabilities']['handoffAvailable'])
+        self.assertFalse(node['capabilities']['handoffAvailable'])
         features = node['compatibility']['features']['1']
         self.assertNotIn('session.goals', features)
         self.assertNotIn('todos', features)
