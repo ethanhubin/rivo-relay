@@ -21,10 +21,13 @@ internal fun FollowChatContent(
     following: Boolean,
     lastIndex: Int,
     contentRevision: Any,
+    streamingText: State<String>? = null,
 ) {
-    val revision = remember(list) { arrayOfNulls<Any>(1) }
+    val revision = remember(list) { arrayOfNulls<Any>(2) }
+    val text = streamingText?.value
     SideEffect {
-        if (revision[0] != contentRevision) {
+        if (revision[0] != contentRevision || revision[1] != text) {
+            revision[1] = text
             revision[0] = contentRevision
             if (following && !list.isScrollInProgress && lastIndex >= 0) list.requestScrollToItem(lastIndex)
         }

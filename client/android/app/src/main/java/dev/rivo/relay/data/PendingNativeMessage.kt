@@ -32,7 +32,8 @@ fun pendingNativeMessage(value: JSONObject, input: List<JSONObject> = value.obje
 /** Only the native clientId may take over an optimistic user message; equal prose is unrelated. */
 fun projectedSessionMessages(snapshot: SessionSnapshot?, pending: List<PendingNativeMessage>): List<NativeMessage> {
     val native = snapshot?.messages.orEmpty()
-    val confirmed = native.asSequence().filter { it.type in setOf("userMessage", "user_message") }
+    if (pending.isEmpty()) return native
+    val confirmed = native.asSequence().filter { it.type == "userMessage" || it.type == "user_message" }
         .map { it.raw.string("clientId") }.filter(String::isNotBlank).toSet()
     val queuedClients = snapshot?.queue.orEmpty().map { it.nativeClientId }.filter(String::isNotBlank).toSet()
     val result = native.toMutableList()
@@ -66,6 +67,7 @@ fun projectedSessionMessages(snapshot: SessionSnapshot?, pending: List<PendingNa
 
 /** Display-only queue receipts; these do not grant queue operations. */
 fun projectedPendingQueue(snapshot: SessionSnapshot?, pending: List<PendingNativeMessage>): List<QueueTask> {
+    if (pending.none { it.kind == "queue" && it.delivery != "failed" }) return emptyList()
     val known = snapshot?.queue.orEmpty().map { it.nativeClientId.ifBlank { it.id } }.toSet() +
         snapshot?.messages.orEmpty().map { it.raw.string("clientId") }
     return pending.filter { it.kind == "queue" && it.delivery != "failed" && it.clientId !in known }

@@ -20,6 +20,12 @@ data class SessionState(
     val controlNotice get() = synchronization.notice
     val offline get() = synchronization.connection == SessionConnection.OFFLINE
 
+    // Keep metadata and permissions current without invalidating the whole app on output deltas.
+    internal fun displayBase(): SessionState {
+        val live = snapshot?.messages as? LiveMessages ?: return this
+        return copy(snapshot = snapshot.copy(messages = live.base))
+    }
+
     fun transition(event: SessionSyncEvent) = copy(synchronization = synchronization.reduce(event))
 }
 

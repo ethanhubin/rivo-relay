@@ -74,7 +74,7 @@ class SessionController(private val api: RelayApi, private val scope: CoroutineS
             // Cancel the old transport immediately; retain read-only content while no route exists.
             activeJob = scope.launch {
                 var cached: SessionSnapshot? = null
-                try { if (mutable.value.snapshot == null) cached = store?.loadSnapshot(id)?.let { withContext(Dispatchers.Default) { sessionSnapshot(it) } } }
+                try { if (mutable.value.snapshot == null) cached = store?.loadSnapshot(id)?.let { withContext(Dispatchers.Default) { sessionSnapshot(it).prepareHistory() } } }
                 catch (e: Exception) { if (e is CancellationException) throw e }
                 if (isCurrent(id, targetGeneration)) mutable.update {
                     it.copy(snapshot = it.snapshot ?: cached)
@@ -188,7 +188,7 @@ class SessionController(private val api: RelayApi, private val scope: CoroutineS
             // A slow disk read must not delay the first authoritative request.
             val cachedRead = if (store != null && mutable.value.snapshot == null) launch {
                 try {
-                    val cached = store.loadSnapshot(id)?.let { withContext(Dispatchers.Default) { sessionSnapshot(it) } }
+                    val cached = store.loadSnapshot(id)?.let { withContext(Dispatchers.Default) { sessionSnapshot(it).prepareHistory() } }
                     if (cached != null && isCurrent(id, targetGeneration)) mutable.update {
                         if (it.snapshot == null && it.stale) it.copy(snapshot = cached) else it
                     }
@@ -265,7 +265,7 @@ class SessionController(private val api: RelayApi, private val scope: CoroutineS
                                     changes = mergeTurnDiagnostics(previous.snapshot?.changes.orEmpty(), snapshot.changes),
                                     reviewDiagnostics = mergeTurnDiagnostics(previous.snapshot?.reviewDiagnostics.orEmpty(), snapshot.reviewDiagnostics))
                                 else -> snapshot
-                            }
+                            }.prepareHistory(previous.snapshot)
                         }
                         if (!isCurrent(id, targetGeneration) || requestControlEpoch != controlEpoch || requestHistoryEpoch != historyEpoch ||
                             mutable.value.snapshot !== previous.snapshot) { signals.trySend(Unit); return@withLock }
@@ -499,7 +499,7 @@ class SessionController(private val api: RelayApi, private val scope: CoroutineS
         while (isCurrent(id, generation) && historyEpoch == epoch) {
             val base = mutable.value.snapshot ?: return false
             if (base.nativeRevision != revision) return false
-            val updated = withContext(Dispatchers.Default) { project(base) }
+            val updated = withContext(Dispatchers.Default) { project(base).prepareHistory() }
             if (!isCurrent(id, generation) || historyEpoch != epoch) return false
             if (mutable.value.snapshot !== base) continue
             mutable.update { it.copy(snapshot = updated, historyCursor = cursor, earlierLoaded = true,

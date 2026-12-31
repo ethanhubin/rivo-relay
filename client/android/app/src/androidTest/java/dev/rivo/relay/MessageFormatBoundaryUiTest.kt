@@ -35,7 +35,7 @@ class MessageFormatBoundaryUiTest {
                 inlineImage = { Text(it, Modifier.testTag("unexpected_inline_image")) })
         } } } }
         compose.onNodeWithTag("unexpected_inline_image").assertDoesNotExist()
-        compose.onNodeWithTag("message_text").assertTextContains("![example](/tmp/hidden.png)", substring = true)
+        compose.onNodeWithTag("message_code").assertTextContains("![example](/tmp/hidden.png)", substring = true)
         compose.onNodeWithTag("markdown_table_message_0_1").assertExists()
     }
 

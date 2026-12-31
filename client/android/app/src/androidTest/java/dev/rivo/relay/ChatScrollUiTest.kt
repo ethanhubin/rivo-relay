@@ -7,7 +7,9 @@ import androidx.activity.ComponentActivity
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.Surface
-import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.*
+import dev.rivo.relay.data.applyLiveDelta
+import dev.rivo.relay.data.prepareHistory
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
@@ -37,10 +39,13 @@ class ChatScrollUiTest {
                     .put("text", if (it == count - 1) tail else "历史消息 $it\n\n这是用于检查滚动位置的正文。")) }
             })))).put("status", "idle"))
     private val current = mutableStateOf(SessionState(id = "scroll-test", synchronization = SessionSynchronization.opening()))
+    private var pageCommits = 0
     private fun show(onEarlier: () -> Unit = {}) {
         compose.activityRule.scenario.onActivity { it.enableEdgeToEdge() }
         compose.setContent { RivoTheme { Surface(Modifier.fillMaxSize()) { Box(Modifier.systemBarsPadding()) {
-            ChatScreen(state = current.value, busy = false, blocked = false, models = emptyList(),
+            val base by remember { derivedStateOf(structuralEqualityPolicy()) { current.value.displayBase() } }
+            SideEffect { pageCommits++ }
+            ChatScreen(state = base, liveSession = current, busy = false, blocked = false, models = emptyList(),
                 onBack = {}, onSend = { _, _, _, _ -> }, onStop = {}, onRespond = { _, _ -> },
                 onRefresh = {}, onLoadModels = {}, onEarlier = onEarlier, readFile = { JSONObject() })
         } } } }
@@ -69,8 +74,11 @@ class ChatScrollUiTest {
             SessionSyncEvent.HistoryInvalidated, SessionSyncEvent.RouteUnavailable, SessionSyncEvent.Open(true))) {
             compose.runOnIdle { current.value = current.value.transition(event) }
             compose.waitForIdle()
-            compose.onNodeWithTag("execution_stage_pending").assertIsDisplayed()
-            compose.onNodeWithTag("ownership_takeover").assertDoesNotExist()
+            // A slow refresh alone keeps verified activity. Revalidation keeps the
+            // last confirmed writer visible, but this fixture has no action handler.
+            val stage = if (event == SessionSyncEvent.ReadSlow) "execution_stage_shimmer" else "execution_stage_pending"
+            compose.onNodeWithTag(stage).assertIsDisplayed()
+            compose.onNodeWithTag("ownership_takeover").assertIsDisplayed().assertIsNotEnabled()
             assertEquals(beforeScroll, history.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange].value(), 0.01f)
             assertEquals(beforeWriter, compose.onNodeWithTag("writer_status").fetchSemanticsNode().boundsInRoot.height, 0.01f)
             assertEquals(beforeAnchor, compose.onNodeWithTag("latest_message_anchor").fetchSemanticsNode().boundsInRoot)
@@ -89,6 +97,56 @@ class ChatScrollUiTest {
         compose.onNodeWithText("长消息第 60 段", substring = true).assertIsDisplayed()
         evidence("chat-scroll-long-message-0.1.5")
     }
+    @Test fun bufferedReplyFollowsBottomAndFlushesOnCompletionWithLongHistory() {
+        val initial = snapshot(1000, "开头").copy(status = "running", activeTurnId = "turn")
+        current.value = SessionState(id = initial.id, snapshot = initial)
+        show()
+        atLatest()
+        val text = "新段落\n\n".repeat(20) + "流式末尾"
+        val before = compose.runOnIdle { pageCommits }
+        val event = JSONObject().put("method", "item/agentMessage/delta").put("params", JSONObject()
+            .put("threadId", initial.id).put("turnId", "turn").put("itemId", "message-999")
+            .put("relayOffset", 2).put("delta", text))
+        compose.runOnIdle { current.value = current.value.copy(snapshot = initial.applyLiveDelta(event)!!) }
+        compose.waitUntil(10000) {
+            compose.onAllNodesWithText("流式末尾", substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("流式末尾", substring = true).assertIsDisplayed()
+        atLatest()
+        compose.runOnIdle {
+            assertEquals("Output delta must not invalidate the page", before, pageCommits)
+            current.value = current.value.copy(snapshot = initial.copy(status = "idle", activeTurnId = "",
+                messages = initial.messages.dropLast(1) + initial.messages.last().copy(text = "修正后的完整正文")))
+        }
+        compose.onNodeWithText("修正后的完整正文").assertIsDisplayed()
+        compose.onNodeWithText("流式末尾", substring = true).assertDoesNotExist()
+        atLatest()
+    }
+
+    @Test fun evictedHistoryPagesKeepReadingPositionDuringLiveOutput() {
+        val initial = snapshot(1000, "开始").copy(status = "running", activeTurnId = "turn").prepareHistory()
+        current.value = SessionState(id = initial.id, snapshot = initial)
+        show()
+        atLatest()
+        val history = compose.onNodeWithTag("chat_history")
+        history.performTouchInput { swipeDown() }
+        for (index in listOf(250, 600, 20, 250)) {
+            history.performScrollToIndex(index)
+            compose.onNodeWithText("历史消息 $index\n", substring = true).assertIsDisplayed()
+        }
+        val anchor = compose.onNodeWithText("历史消息 250\n", substring = true)
+        val before = anchor.fetchSemanticsNode().boundsInRoot.top
+        val event = JSONObject().put("method", "item/agentMessage/delta").put("params", JSONObject()
+            .put("threadId", initial.id).put("turnId", "turn").put("itemId", "message-999")
+            .put("relayOffset", 2).put("delta", "最新输出"))
+        compose.runOnIdle { current.value = current.value.copy(snapshot = initial.applyLiveDelta(event)!!) }
+        compose.waitForIdle()
+        assertEquals(before, anchor.fetchSemanticsNode().boundsInRoot.top, 1f)
+        compose.onNodeWithTag("jump_to_latest").performClick()
+        compose.waitUntil(10000) { compose.onAllNodesWithText("开始最新输出").fetchSemanticsNodes().isNotEmpty() }
+        atLatest()
+    }
+
     @Test fun readingHistoryStaysPutUntilFloatingButtonRestoresFollowing() {
         current.value = SessionState(id="scroll-test", snapshot=snapshot(30)); show(); atLatest()
         compose.onNodeWithTag("chat_history").performTouchInput { swipeDown() }

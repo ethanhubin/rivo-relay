@@ -58,7 +58,9 @@ class NativeMessageFormatsTest {
             val updated = state.applyLiveDelta(JSONObject("""{"method":"item/commandExecution/outputDelta","params":{"threadId":"thread","turnId":"turn","itemId":"cmd","delta":" new","relayOffset":3}}"""))!!.messages.single()
             assertEquals(if (terminal == "completed") "unknown" else "failed", updated.activity!!.status)
             assertEquals("inProgress", updated.raw.string("status"))
-            assertEquals("old new", updated.raw.string("aggregatedOutput"))
+            // A terminal turn is authoritative even if its last item still says inProgress.
+            assertSame(parsed, updated)
+            assertEquals("old", updated.raw.string("aggregatedOutput"))
         }
     }
 
