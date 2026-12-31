@@ -150,8 +150,9 @@ internal fun SelectableReadOnlyText(
       onValueChange = { selection = it.selection },
       modifier =
         modifier
-          // Measure the text itself instead of inheriting the input field minimum width.
-          .width(IntrinsicSize.Max)
+          // Keep short bubbles compact. Measuring an entire long line at its unwrapped
+          // width can overflow Compose constraints before the parent can clamp it.
+          .then(if (rendered.length <= 512) Modifier.width(IntrinsicSize.Max) else Modifier)
           .onGloballyPositioned {
             textOrigin = it.positionInWindow()
             visibleTextBounds = it.boundsInWindow().translate(-textOrigin)

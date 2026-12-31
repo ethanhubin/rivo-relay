@@ -11,6 +11,7 @@ import dev.rivo.relay.data.SessionSnapshot
 import dev.rivo.relay.data.string
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlin.math.max
 
 /** Presentation only: persisted text, copy/quote sources and completion state stay authoritative. */
@@ -75,19 +76,27 @@ internal fun shouldBufferMessage(message: NativeMessage?, snapshot: SessionSnaps
 
 /** One buffer above the lazy list, so text and its scroll request commit together. */
 @Composable
-internal fun rememberStreamingMessageText(identity: String?, source: String, streaming: Boolean): String {
+internal fun rememberStreamingMessageText(identity: String?, initial: String, source: State<String>, streaming: Boolean): State<String> {
     val lifecycle = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value
     val motionScale = rememberCoroutineScope().coroutineContext[MotionDurationScale]?.scaleFactor ?: 1f
     val enabled = streaming && lifecycle.isAtLeast(Lifecycle.State.STARTED) && motionScale > 0f
-    val buffer = remember(identity) { StreamingTextBuffer(source, enabled) }
-    var displayed by remember(buffer) { mutableStateOf(source) }
+    val buffer = remember(identity) { StreamingTextBuffer(initial, enabled) }
+    var displayed by remember(buffer) { mutableStateOf(initial) }
     // A completion, replacement, or background transition must not wait for the next tick.
-    val result = if (!enabled || !source.startsWith(displayed)) source else displayed
-    SideEffect {
-        buffer.update(source, enabled, SystemClock.uptimeMillis())
-        displayed = buffer.text
+    // Defer reads to the current row and the scroll anchor, so buffer ticks skip ChatScreen.
+    val result = remember(buffer, source, enabled) {
+        derivedStateOf(structuralEqualityPolicy()) {
+            val text = source.value
+            if (!enabled || !text.startsWith(displayed)) text else displayed
+        }
     }
-    LaunchedEffect(buffer, enabled) {
+    LaunchedEffect(buffer, enabled, source) {
+        launch {
+            snapshotFlow { source.value }.collect { text ->
+                buffer.update(text, enabled, SystemClock.uptimeMillis())
+                displayed = buffer.text
+            }
+        }
         if (enabled) while (isActive) {
             delay(50)
             if (buffer.pending) withFrameNanos {

@@ -66,23 +66,28 @@ internal fun parseReviewComment(line: String): ReviewComment? {
     return ReviewComment(title, body, file, start, end, values["priority"]?.toIntOrNull()?.takeIf { it in 0..3 })
 }
 
+internal fun reviewFenceAfter(fence: MarkdownFence?, line: String): MarkdownFence? {
+    val trimmed = line.trimStart()
+    val marker = trimmed.firstOrNull()?.takeIf { it == '`' || it == '~' } ?: return fence
+    val length = markdownRunLength(trimmed, 0, marker)
+    if (length < 3) return fence
+    if (fence == null) return MarkdownFence(marker, length)
+    return if (marker == fence.marker && length >= fence.length && trimmed.drop(length).isBlank()) null else fence
+}
+
 internal fun reviewMessageParts(markdown: String): List<ReviewMessagePart> {
     val parts = mutableListOf<ReviewMessagePart>()
     val text = mutableListOf<String>()
-    var fence: Char? = null
-    var fenceLength = 0
+    var fence: MarkdownFence? = null
     fun flush() { if (text.isNotEmpty()) { parts += ReviewMessagePart.Text(text.joinToString("\n")); text.clear() } }
     markdown.lines().forEach { line ->
-        val trimmed = line.trimStart()
-        val marker = trimmed.firstOrNull()?.takeIf { it == '`' || it == '~' }
-        val markerLength = if (marker != null) trimmed.takeWhile { it == marker }.length else 0
-        if (markerLength >= 3) {
-            if (fence == null) { fence = marker; fenceLength = markerLength }
-            else if (fence == marker && markerLength >= fenceLength && trimmed.drop(markerLength).isBlank()) fence = null
+        val before = fence
+        fence = reviewFenceAfter(before, line)
+        if (before != null || fence != null) {
             text += line
         } else {
-            val comment = if (fence == null) parseReviewComment(line) else null
-            val visualization = if (fence == null) parseVisualizationPath(line) else null
+            val comment = parseReviewComment(line)
+            val visualization = parseVisualizationPath(line)
             when {
                 comment != null -> { flush(); parts += ReviewMessagePart.Finding(comment) }
                 visualization != null -> { flush(); parts += ReviewMessagePart.Visualization(visualization) }

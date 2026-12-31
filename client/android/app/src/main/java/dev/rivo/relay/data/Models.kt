@@ -163,7 +163,22 @@ private val deltaFields = mapOf(
 fun supportsLiveDelta(method: String) = method in deltaFields
 
 class NativeMessageIndex(messages: List<NativeMessage>) {
-    internal val positions = messages.withIndex().associate { (index, message) -> (message.turnId to message.id) to index }
+    private val base = (messages as? LiveMessages)?.base ?: messages
+    private val positions = mutableMapOf<Pair<String, String>, Int>()
+    private var cursor = base.size
+
+    // Most streams touch the last item. Index backwards on demand, preserving last-ID wins.
+    @Synchronized
+    internal fun position(identity: Pair<String, String>): Int? {
+        positions[identity]?.let { return it }
+        while (cursor > 0) {
+            val message = base[--cursor]
+            val key = message.turnId to message.id
+            positions.putIfAbsent(key, cursor)
+            if (key == identity) return cursor
+        }
+        return null
+    }
 }
 
 private val terminalStatuses = setOf("completed", "failed", "interrupted", "canceled", "cancelled", "declined")
@@ -188,8 +203,8 @@ private class DeltaText(private val original: String) {
     override fun toString() = builder?.toString() ?: original
 }
 
-/** Atomic batch: validate offsets against private builders; copy each changed item/list only once. */
-fun SessionSnapshot.applyLiveDeltas(events: List<JSONObject>, index: NativeMessageIndex = NativeMessageIndex(messages)): SessionSnapshot? {
+/** Atomic batch: validate offsets against private builders; publish only changed items. */
+fun SessionSnapshot.applyLiveDeltas(events: List<JSONObject>, index: NativeMessageIndex = (messages as? LiveMessages)?.index ?: NativeMessageIndex(messages)): SessionSnapshot? {
     val changes = linkedMapOf<Int, MutableMap<Pair<String, Int?>, DeltaText>>()
     for (event in events) {
         val field = deltaFields[event.string("method")] ?: return null
@@ -197,7 +212,7 @@ fun SessionSnapshot.applyLiveDeltas(events: List<JSONObject>, index: NativeMessa
         if (params.string("threadId").ifBlank { params.string("conversationId") } != id) return null
         val identity = params.string("turnId") to params.string("itemId")
         if (identity.first.isBlank() || identity.second.isBlank()) return null
-        val position = index.positions[identity] ?: return null
+        val position = index.position(identity) ?: return null
         val old = messages.getOrNull(position) ?: return null
         if (old.turnId != identity.first || old.id != identity.second || old.type != field.type) return null
         // Late SSE chunks cannot extend a finalized item or a corrected terminal turn.
@@ -229,7 +244,7 @@ fun SessionSnapshot.applyLiveDeltas(events: List<JSONObject>, index: NativeMessa
         if (!text.append(offset, delta)) return null
     }
     if (changes.values.none { fields -> fields.values.any { it.changed } }) return this
-    val updated = messages.toMutableList()
+    val updated = mutableMapOf<Int, NativeMessage>()
     changes.forEach { (position, fields) ->
         if (fields.values.none { it.changed }) return@forEach
         val old = messages[position]
@@ -255,7 +270,7 @@ fun SessionSnapshot.applyLiveDeltas(events: List<JSONObject>, index: NativeMessa
         }
         updated[position] = old.copy(text = text, raw = raw, activity = activity)
     }
-    return copy(messages = updated)
+    return copy(messages = LiveMessages.replace(messages, index, updated))
 }
 
 fun SessionSnapshot.applyLiveDelta(event: JSONObject): SessionSnapshot? = applyLiveDeltas(listOf(event))

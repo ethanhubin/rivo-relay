@@ -166,7 +166,10 @@ private fun ConnectedApp(node: NodeRuntime, error: String?, setError: (String?) 
         }
     }
     val catalog by node.catalog.state.collectAsStateWithLifecycle()
-    val session by node.session.state.collectAsStateWithLifecycle()
+    val liveSession = node.session.state.collectAsStateWithLifecycle()
+    val session by remember(liveSession) {
+        derivedStateOf(structuralEqualityPolicy()) { liveSession.value.displayBase() }
+    }
     val transportNetwork by node.network.collectAsStateWithLifecycle()
     val recovery by node.recovery.state.collectAsStateWithLifecycle()
     val connectionStatus by node.api.connectionStatus.collectAsStateWithLifecycle()
@@ -493,6 +496,7 @@ private fun ConnectedApp(node: NodeRuntime, error: String?, setError: (String?) 
                         })
                 }
                 "chat" -> ChatScreen(session.takeIf { it.id == threadId }?.let { if (network == null) it.transition(SessionSyncEvent.RouteUnavailable) else it } ?: SessionState(id = threadId, synchronization = SessionSynchronization.opening()), sending, !writable, catalog.models, ::back,
+                    liveSession = liveSession,
                     onOpenAgent = { child ->
                         threadId?.takeIf { it != child }?.let { parent ->
                             agentParents = agentParents + parent

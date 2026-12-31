@@ -19,8 +19,22 @@ fun MessageContent(
     onSaveFile: ((String) -> Unit)? = null,
     inlineImage: (@Composable (String) -> Unit)? = null,
     cacheBlocks: Boolean = true,
+    streaming: Boolean = false,
     onFile: (String) -> Unit = {},
 ) {
+    if (streaming) {
+        val parser = remember { StreamingMarkdown() }
+        val chunks = remember(markdown) { parser.split(markdown) }
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            chunks.forEachIndexed { index, chunk ->
+                if (chunk.isNotBlank()) key(index) {
+                    MessageContent(chunk, cwd, onQuoteText, onSaveFile, inlineImage,
+                        cacheBlocks = false, onFile = onFile)
+                }
+            }
+        }
+        return
+    }
     val clipboard = LocalClipboardManager.current
     val onCopyText: (String) -> Unit = { clipboard.setText(AnnotatedString(it)) }
     val openExternalLink = rememberConfirmedWebLinkOpener(markdown, onSaveFile)

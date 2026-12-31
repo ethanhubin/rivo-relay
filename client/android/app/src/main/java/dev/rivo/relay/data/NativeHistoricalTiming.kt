@@ -10,15 +10,14 @@ data class NativeHistoricalTiming(val turnId: String, val label: String)
 
 /** Boundaries are before row N (rows.size means after the final row); no extra lazy indices. */
 fun nativeHistoricalTimingRows(rows: List<NativeTimelineRow>, turns: List<NativeTurnSettings>,
+    tailTurnId: String?): Map<Int, List<NativeHistoricalTiming>> =
+    historicalTimingByTurn(rows.map { it.turnId }, turns, tailTurnId)
+
+internal fun historicalTimingByTurn(rowTurns: List<String>, turns: List<NativeTurnSettings>,
     tailTurnId: String?): Map<Int, List<NativeHistoricalTiming>> {
     val first = mutableMapOf<String, Int>()
     val last = mutableMapOf<String, Int>()
-    rows.forEachIndexed { index, row ->
-        val id = when (row) {
-            is NativeTimelineRow.Message -> row.message.turnId
-            is NativeTimelineRow.Activities -> row.messages.first().turnId
-            is NativeTimelineRow.Notice -> row.turn.turnId
-        }
+    rowTurns.forEachIndexed { index, id ->
         first.putIfAbsent(id, index)
         last[id] = index
     }
@@ -33,7 +32,7 @@ fun nativeHistoricalTimingRows(rows: List<NativeTimelineRow>, turns: List<Native
     var precedingEnd: Int? = null
     ordered.forEachIndexed { index, turn ->
         if (turn.turnId != tailTurnId) nativeHistoricalTimingLabel(turn)?.let { label ->
-            val boundary = last[turn.turnId]?.plus(1) ?: following[index] ?: precedingEnd ?: rows.size
+            val boundary = last[turn.turnId]?.plus(1) ?: following[index] ?: precedingEnd ?: rowTurns.size
             result.getOrPut(boundary) { mutableListOf() }.add(NativeHistoricalTiming(turn.turnId, label))
         }
         last[turn.turnId]?.let { precedingEnd = it + 1 }

@@ -91,6 +91,7 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
     onForwardLink: ((String, String?, String, String) -> Unit)? = null, draftReloadKey: Long = 0, pendingCwd: String = "",
     onOpenAgent: ((String) -> Unit)? = null,
     mediaApi: dev.rivo.relay.data.RelayApi? = null,
+    liveSession: State<SessionState>? = null,
     cachedFile: (suspend (String, (Long, Long) -> Unit) -> java.io.File)? = null) {
     val mediaContext = androidx.compose.ui.platform.LocalContext.current
     val mediaClient = remember(mediaApi, state.id) { mediaApi?.let { dev.rivo.relay.data.CodexMediaClient(it, state.id.orEmpty(), mediaContext) } }
@@ -139,11 +140,26 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
         confirmButton = {},
         dismissButton = { TextButton(enabled = !busy, onClick = { forkTurn = null }) { Text("取消") } })
     val snapshot = state.snapshot
+    val live = rememberLiveMessages(snapshot, liveSession)
     val capabilities = LocalRuntimeCapabilities.current.withOverrides(snapshot?.capabilities)
     val nativeQueue = capabilities.supports("session.queue.native")
     androidx.compose.runtime.SideEffect { mediaClient?.updateRevision(state.mediaValidationEpoch) }
     var mediaAssets by remember(mediaClient) { mutableStateOf(emptyList<JSONObject>()) }
-    val generated = remember(snapshot?.messages) { generatedMediaRequests(snapshot?.messages.orEmpty()) }
+    val pending = if (pendingTitle == null) state.pendingMessages else emptyList()
+    val prepared = (snapshot?.messages as? PreparedHistory)?.takeIf {
+        pending.isEmpty() && it.activeTurnId == snapshot.activeTurnId && it.turns == snapshot.turnSettings
+    }
+    val projection = prepared?.timeline ?: run {
+        val timelineCache = remember(state.id) { NativeTimelineCache() }
+        remember(timelineCache, snapshot?.messages, snapshot?.turnSettings, pending,
+            snapshot?.activeTurnId, snapshot?.queue.takeIf { pending.isNotEmpty() }) {
+            timelineCache.project(projectedSessionMessages(snapshot, pending), snapshot?.activeTurnId, snapshot?.turnSettings.orEmpty())
+        }
+    }
+    val timeline = projection.rows
+    val history = projection.index
+    val lastReplyIds = history.lastReplyIds
+    val generated = remember(history) { generatedMediaRequests(snapshot?.messages.orEmpty()) }
     val mediaIndex = remember(mediaAssets) { nativeMediaIndex(mediaAssets) }
     val mediaSources = remember(mediaAssets) { nativeMediaSourceIndex(mediaAssets) }
     LaunchedEffect(mediaClient, generated, state.stale) {
@@ -163,10 +179,16 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
     val cwd = snapshot?.settings?.string("cwd")?.takeIf(String::isNotBlank) ?: pendingCwd
     val galleryCache = remember(mediaClient, state.id) { NativeGalleryCache() }
     val gallery = key(galleryCache) {
-        val sources by produceState(emptyList<String>(), snapshot?.messages, cwd, mediaIndex) {
+        val sources by produceState(emptyList<String>(), live, cwd, mediaIndex) {
             value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
                 val context = kotlinx.coroutines.currentCoroutineContext()
                 galleryCache.sources(snapshot?.messages.orEmpty(), cwd, mediaIndex) { context.ensureActive() }
+            }
+            snapshotFlow { live.value }.collect { output ->
+                value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                    val context = kotlinx.coroutines.currentCoroutineContext()
+                    galleryCache.update(output) { context.ensureActive() }
+                }
             }
         }
         sources
@@ -395,31 +417,25 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
     var followLatest by remember(state.id) { mutableStateOf(true) }
     var scrollingTowardLatest by remember(state.id) { mutableStateOf(false) }
     val followThresholdPx = with(LocalDensity.current) { 24.dp.roundToPx() }
-    val latestAssistant = snapshot?.messages?.lastOrNull { it.type in setOf("agentMessage", "agent_message") }
+    val latestAssistant = remember(snapshot?.messages) {
+        snapshot?.messages?.lastOrNull { it.type == "agentMessage" || it.type == "agent_message" }
+    }
     val streamingIdentity = latestAssistant?.let { "${state.id}:${it.turnId}:${it.id}" }
+    val streamingSource = remember(latestAssistant, live) {
+        derivedStateOf(structuralEqualityPolicy()) {
+            latestAssistant?.let { live.value?.resolve(it) ?: it }?.text.orEmpty()
+        }
+    }
     val streamingText = rememberStreamingMessageText(streamingIdentity, latestAssistant?.text.orEmpty(),
-        shouldBufferMessage(latestAssistant, snapshot))
-    val timelineCache = remember(state.id) { NativeTimelineCache() }
-    // Transport/permission revalidation must not regroup the visible running turn.
-    val timeline = remember(state.id, snapshot?.messages, snapshot?.turnSettings, state.pendingMessages, snapshot?.activeTurnId, pendingTitle) {
-        timelineCache.project(projectedSessionMessages(snapshot, if (pendingTitle == null) state.pendingMessages else emptyList()), snapshot?.activeTurnId, snapshot?.turnSettings.orEmpty())
-    }
-    val agentDetails = remember(snapshot?.messages) { nativeAgentDetailsByMessage(snapshot?.messages.orEmpty()) }
-    val resourceRows = remember(timeline) { nativeResourceRows(timeline) }
-    // Preserve lastOrNull semantics, including review replies and empty turn IDs.
-    val lastReplyIds = remember(snapshot?.messages) {
-        snapshot?.messages.orEmpty()
-            .filter { it.type in setOf("agentMessage", "agent_message", "exitedReviewMode") }
-            .associate { it.turnId to it.id }
-    }
+        streamingSource, shouldBufferMessage(latestAssistant, snapshot))
     val turnFooterCache = remember(state.id) { NativeTurnFooterCache() }
     val turnFooter = remember(turnFooterCache, snapshot, state.synchronization) {
         turnFooterCache.project(snapshot, state.stale || state.loading || state.readError != null,
             System.currentTimeMillis() / 1000, android.os.SystemClock.elapsedRealtime())
     }
     val turnFooterBoundary = turnFooter?.let { nativeTurnFooterBoundary(timeline, it) }
-    val historicalTiming = remember(timeline, snapshot?.turnSettings, turnFooter?.turn?.turnId) {
-        nativeHistoricalTimingRows(timeline, snapshot?.turnSettings.orEmpty(), turnFooter?.turn?.turnId)
+    val historicalTiming = remember(history, turnFooter?.turn?.turnId) {
+        historicalTimingByTurn(history.rowTurns, snapshot?.turnSettings.orEmpty(), turnFooter?.turn?.turnId)
     }
     val inlineHistoricalTiming = remember(historicalTiming, lastReplyIds) {
         historicalTiming.values.flatten().filter { it.turnId in lastReplyIds }.associateBy { it.turnId }
@@ -434,7 +450,7 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
     SideEffect {
         val anchor = historyAnchor
         if (anchor != null && timeline.firstOrNull()?.key != anchor.firstKey) {
-            val index = timeline.indexOfFirst { it.key == anchor.key }
+            val index = history.rowPositions[anchor.key] ?: -1
             if (index >= 0) {
                 list.requestScrollToItem(index + (if (state.historyCursor != null) 1 else 0), -anchor.offset)
             }
@@ -444,19 +460,17 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
     val executionActive = state.executionActive
     val currentActivity = (timeline.lastOrNull() as? NativeTimelineRow.Activities)
         ?.takeIf { executionActive && it.messages.lastOrNull()?.turnId == snapshot?.activeTurnId }
-    val modelChangeRows = remember(timeline, snapshot?.turnSettings) {
-        val changes = nativeModelChanges(snapshot?.turnSettings.orEmpty())
-        val seen = mutableSetOf<String>()
-        timeline.mapNotNull { row ->
-            val turnId = when (row) { is NativeTimelineRow.Message -> row.message.turnId; is NativeTimelineRow.Activities -> row.messages.first().turnId; is NativeTimelineRow.Notice -> row.turn.turnId }
-            if (seen.add(turnId)) changes[turnId]?.let { row.key to it } else null
-        }.toMap()
+    val changesByTurn = remember(snapshot?.changes) {
+        buildMap { snapshot?.changes?.forEach { putIfAbsent(it.string("turnId"), it) } }
+    }
+    val diagnosticsByTurn = remember(snapshot?.reviewDiagnostics) {
+        snapshot?.reviewDiagnostics.orEmpty().associateBy { it.string("turnId") }
     }
     val loadEarlierWithAnchor by rememberUpdatedState(newValue = {
         if (!state.loading && !state.loadingEarlier && !state.stale &&
             snapshot?.historyReady == true && state.historyCursor != null) {
             followLatest = false
-            val keys = timeline.map { it.key }.toSet()
+            val keys = history.rowPositions.keys
             historyAnchor = list.layoutInfo.visibleItemsInfo.firstOrNull { it.key in keys }?.let {
                 HistoryScrollAnchor(it.key as String, it.offset, timeline.firstOrNull()?.key)
             }
@@ -527,9 +541,9 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
         if (capabilities.allows("session.ownership") && pendingTitle == null && state.displayControl().state == ControlState.EXTERNAL) NativeWriterStatus(state, nodeName, writerBusy || busy || blocked, onWriterAction, takeoverBlockedReason, onRefresh)
         var bottomOverlayHeight by remember { mutableIntStateOf(0) }
         val bottomOverlayPadding = with(LocalDensity.current) { bottomOverlayHeight.toDp() }
-        val trailingDiagnostics = snapshot?.reviewDiagnostics.orEmpty().filter { diagnostic ->
-            diagnostic.string("status") != "verified" && snapshot?.messages.orEmpty().none {
-                it.turnId == diagnostic.string("turnId") && it.type in setOf("agentMessage", "agent_message", "exitedReviewMode")
+        val trailingDiagnostics = remember(snapshot?.reviewDiagnostics, lastReplyIds) {
+            snapshot?.reviewDiagnostics.orEmpty().filter { diagnostic ->
+                diagnostic.string("status") != "verified" && diagnostic.string("turnId") !in lastReplyIds
             }
         }
         val showPendingIntro = pendingTitle != null && timeline.isEmpty()
@@ -543,8 +557,8 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
             listOf(showPendingIntro, state.historyCursor != null, showEmptyIntro,
                 showTimingTail, showTurnFooter, showExecutionStage).count { it }
         FollowChatContent(list, followLatest, lastItemIndex,
-            listOf(timeline, streamingIdentity, streamingText, turnFooter, historicalTiming,
-                trailingDiagnostics, lastItemIndex, bottomOverlayHeight))
+            listOf(timeline, streamingIdentity, turnFooter, historicalTiming,
+                trailingDiagnostics, lastItemIndex, bottomOverlayHeight), streamingText)
         Box(Modifier.weight(1f).fillMaxWidth()) {
         // Draw history behind the rounded composer; reserve scroll space for the final message.
         LazyColumn(state = list, modifier = Modifier.fillMaxSize().padding(bottom = 20.dp).nestedScroll(scrollConnection).testTag("chat_history"), contentPadding = PaddingValues(start = 20.dp, top = 20.dp, end = 20.dp, bottom = bottomOverlayPadding + 20.dp), verticalArrangement = Arrangement.spacedBy(chatActivitySpacing)) {
@@ -559,10 +573,11 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
             }
             itemsIndexed(timeline, key = { _, row -> row.key }, contentType = { _, row ->
                 when (row) { is NativeTimelineRow.Message -> row.message.type; is NativeTimelineRow.Activities -> "activity_group"; is NativeTimelineRow.Notice -> "turn_notice" }
-            }) { index, row ->
+            }) { index, baseRow ->
+                val row = rememberLiveRow(baseRow, live).value
                 HistoricalTurnTiming(standaloneHistoricalTiming[index].orEmpty())
                 if (turnFooterBoundary == index && turnFooter != null) NativeTurnDuration(turnFooter)
-                val modelChange = modelChangeRows[row.key]
+                val modelChange = history.modelChangeRows[row.key]
                 val consecutiveActivities = row is NativeTimelineRow.Activities &&
                     timeline.getOrNull(index - 1) is NativeTimelineRow.Activities && modelChange == null
                 if ((index > 0 || state.historyCursor != null) && !consecutiveActivities) {
@@ -571,7 +586,7 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
                 modelChange?.let { label -> Text(label,
                     Modifier.fillMaxWidth().padding(bottom = chatActivitySpacing).testTag("model_change_notice"),
                     style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                if (row is NativeTimelineRow.Activities) NativeActivityGroup(row, isCurrent = row.key == currentActivity?.key && !state.stale, resourceItems = resourceRows[row.key].orEmpty(), agentDetails = agentDetails, onOpenAgent = onOpenAgent) { path -> nativeFilePath(path, cwd)?.let(::openFile) }
+                if (row is NativeTimelineRow.Activities) NativeActivityGroup(row, isCurrent = row.key == currentActivity?.key && !state.stale, resourceItems = history.resources[row.key].orEmpty(), agentDetails = history.agents, onOpenAgent = onOpenAgent) { path -> nativeFilePath(path, cwd)?.let(::openFile) }
                 else if (row is NativeTimelineRow.Notice) NativeTurnNotice(row.turn)
                 else if (row is NativeTimelineRow.Message) {
                 val message = row.message
@@ -655,19 +670,20 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
                             }
                     } else if (assistant) {
                         val isLastReply = lastReplyIds[message.turnId] == message.id
-                        val timing = nativeMessageTiming(message, snapshot?.turnSettings?.firstOrNull { it.turnId == message.turnId }, isLastReply)
-                        val visibleText = if (message.id == latestAssistant?.id && message.turnId == latestAssistant.turnId) streamingText else message.text
-                        MessageContent(visibleText, cwd, cacheBlocks = !(snapshot?.isOngoing == true && message.turnId == snapshot.activeTurnId), onQuoteText = quoteText, onSaveFile = saveFile, inlineImage = { source ->
+                        val timing = nativeMessageTiming(message, history.turns[message.turnId], isLastReply)
+                        val latest = message.id == latestAssistant?.id && message.turnId == latestAssistant.turnId
+                        val visibleText = if (latest) streamingText.value else message.text
+                        MessageContent(visibleText, cwd, streaming = latest && shouldBufferMessage(message, snapshot), onQuoteText = quoteText, onSaveFile = saveFile, inlineImage = { source ->
                                 val target = if (isHttpWebLink(source)) source else nativeFilePath(source, cwd)
                                 target?.let { NativeImage(it, readFile, downloadFile = downloadFile) }
                             }, onFile = ::openFile)
                         if (isLastReply && snapshot != null) {
-                            ChangeSummary(snapshot.changes.firstOrNull { it.string("turnId") == message.turnId }) { developerOpen = true }
-                            ReviewDiagnostic(snapshot.reviewDiagnostics.lastOrNull { it.string("turnId") == message.turnId })
+                            ChangeSummary(changesByTurn[message.turnId]) { developerOpen = true }
+                            ReviewDiagnostic(diagnosticsByTurn[message.turnId])
                         }
                         AssistantMessageFooter(message.text, "${message.turnId}:${message.id}", timing.outputAt,
                             forkTurnId = message.turnId.takeIf { isLastReply && onFork != null && capabilities.allows("session.fork") &&
-                                snapshot?.turnSettings?.any { it.turnId == message.turnId && it.status in setOf("completed", "interrupted", "failed") } == true },
+                                message.turnId in history.forkableTurns },
                             forkEnabled = !busy && !blocked && !state.stale,
                             onFork = { forkTurn = message.turnId },
                             historicalTiming = inlineHistoricalTiming[message.turnId].takeIf { isLastReply })
@@ -713,20 +729,11 @@ fun ChatScreen(state: SessionState, busy: Boolean, blocked: Boolean, models: Lis
                     }
                 }
                 }
-                val rowTurn = when (row) {
-                    is NativeTimelineRow.Message -> row.message.turnId
-                    is NativeTimelineRow.Activities -> row.messages.first().turnId
-                    is NativeTimelineRow.Notice -> row.turn.turnId
-                }
-                val nextTurn = timeline.getOrNull(index + 1)?.let { next -> when (next) {
-                    is NativeTimelineRow.Message -> next.message.turnId
-                    is NativeTimelineRow.Activities -> next.messages.first().turnId
-                    is NativeTimelineRow.Notice -> next.turn.turnId
-                } }
-                val terminal = snapshot?.turnSettings?.any { it.turnId == rowTurn && it.status in setOf("completed", "interrupted", "failed") } == true
-                if (onFork != null && capabilities.allows("session.fork") && rowTurn.isNotBlank() && rowTurn != nextTurn && terminal && lastReplyIds[rowTurn] == null) {
+                val rowTurn = row.turnId
+                val nextTurn = history.rowTurns.getOrNull(index + 1)
+                if (onFork != null && capabilities.allows("session.fork") && rowTurn.isNotBlank() && rowTurn != nextTurn && rowTurn in history.forkableTurns && lastReplyIds[rowTurn] == null) {
                     AssistantMessageFooter("", rowTurn,
-                        snapshot?.turnSettings?.firstOrNull { it.turnId == rowTurn }?.completedAt,
+                        history.turns[rowTurn]?.completedAt,
                         forkTurnId = rowTurn, forkEnabled = !busy && !blocked && !state.stale,
                         onFork = { forkTurn = rowTurn })
                 }

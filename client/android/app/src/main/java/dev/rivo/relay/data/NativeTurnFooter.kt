@@ -43,8 +43,7 @@ class NativeTurnFooterCache {
         if (!terminal && turn.status != "inProgress") return pending()
         // A late incomplete read of the same turn must not restart a settled timer.
         if (!terminal && same?.status in setOf("completed", "failed", "interrupted", "canceled", "cancelled")) return pending()
-        val resolved = snapshot.copy(turnSettings = snapshot.turnSettings.map { if (it.turnId == turn.turnId) turn else it })
-        val label = if (terminal) sessionCompletionLabel(resolved) ?: listOfNotNull(
+        val label = if (terminal) sessionCompletionLabel(snapshot.copy(turnSettings = listOf(turn))) ?: listOfNotNull(
             when (turn.status) {
                 "failed" -> "执行失败"
                 "interrupted" -> "已中断"
